@@ -1,3 +1,4 @@
+import { timingLabel, timingPeaks } from './observations.js'
 /**
  * Deterministic developer summary generator.
  * Architecture: signal-ranking → deduplication → insight generation.
@@ -40,8 +41,16 @@ export function determineCoverage({
     }
   }
 
-  const isGraphql = intelligence?.activity?.source === 'graphql_calendar' || (!isEstimated && authenticated)
+  const isGraphql = intelligence?.activity?.source === 'graphql_calendar' || (!isEstimated && authenticated && !dataQuality?.source)
 
+  if (dataQuality?.source && (dataQuality.collectionState !== 'complete' || dataQuality.isTruncated)) {
+    const verifiedDays = dataQuality.observedDaysCount ?? null
+    return {
+      coverageStatus: 'partial', verifiedDays, isComplete: false, isPartial: true, isUnavailable: false,
+      isTruncated: dataQuality.isTruncated, boundaryDate: dataQuality.oldestEventDate ?? null,
+      description: isGraphql ? 'partial calendar' : 'public event sample'
+    }
+  }
   if (isGraphql) {
     return {
       coverageStatus: 'complete',
@@ -81,7 +90,7 @@ export function determineCoverage({
     }
   }
 
-  const coversFullWindow = !isTruncated && verifiedDays !== null && verifiedDays >= windowDays && windowDays <= 90
+  const coversFullWindow = !isTruncated && verifiedDays !== null && verifiedDays >= windowDays && windowDays <= 30
 
   if (coversFullWindow) {
     return {
@@ -114,7 +123,7 @@ export function determineCoverage({
 // ---------------------------------------------------------------------------
 
 function scoreSignals({ user = {}, repos = [], languages = [], contributions = {}, timing = {}, observationWindowDays, dataQuality, intelligence, authenticated, estimated }) {
-  const windowDays = Math.max(1, Number(observationWindowDays) || Number(intelligence?.activity?.observationWindowDays) || 365)
+  const windowDays = Math.max(1, Number(dataQuality?.observationWindowDays) || Number(observationWindowDays) || Number(intelligence?.activity?.observationWindowDays) || 365)
   const eventsUnavailable = Boolean(dataQuality?.eventsUnavailable)
   const isTruncated = Boolean(dataQuality?.isTruncated)
   const isEstimated = Boolean(dataQuality?.isEstimated || estimated)
@@ -133,7 +142,7 @@ function scoreSignals({ user = {}, repos = [], languages = [], contributions = {
     : Math.min(windowDays, Math.max(14, coverage.verifiedDays || 90))
 
   const eng = intelligence?.engagement
-  const collaborationUnavailable = eventsUnavailable || isTruncated || (eng && eng.collectionState !== 'complete')
+  const collaborationUnavailable = !eng || eng.collectionState !== 'complete' || eventsUnavailable
 
   const safeRepos = Array.isArray(repos) ? repos : []
   const safeLangs = Array.isArray(languages) ? languages : []
@@ -143,18 +152,18 @@ function scoreSignals({ user = {}, repos = [], languages = [], contributions = {
 
   const actDays = intelligence?.activity?.source === 'graphql_calendar'
     ? intelligence.activity.recordedContributionDaysCount?.value
-    : intelligence?.activity?.observedPublicEventDaysCount?.value
+    : null
   const actLongest = intelligence?.activity?.source === 'graphql_calendar'
     ? intelligence.activity.contributionLongestStreakDays?.value
-    : intelligence?.activity?.observedPublicEventDateStreakDays?.value
+    : null
   const actCurrent = intelligence?.activity?.source === 'graphql_calendar'
     ? intelligence.activity.contributionCurrentStreakDays?.value
     : 0
 
   const totalContrib = eventsUnavailable
     ? null
-    : (contributions?.total ?? (Array.isArray(contributions?.days) ? contributions.days.reduce((s, d) => s + (d.contributionCount || 0), 0) : null) ?? (intelligence?.activity?.source === 'graphql_calendar' ? intelligence.activity.totalRecordedContributions?.value : null) ?? null)
-  const activeDays = eventsUnavailable ? null : (contributions.activeDays ?? actDays ?? 0)
+    : (contributions?.total ?? (intelligence?.activity?.source === 'graphql_calendar' ? intelligence.activity.totalRecordedContributions?.value : null) ?? null)
+  const activeDays = eventsUnavailable ? null : (contributions.activeDays ?? actDays ?? null)
   const longestStreak = eventsUnavailable ? 0 : (contributions.longestStreak ?? actLongest ?? 0)
   const currentStreak = eventsUnavailable ? 0 : (contributions.currentStreak ?? actCurrent ?? 0)
 
@@ -170,9 +179,10 @@ function scoreSignals({ user = {}, repos = [], languages = [], contributions = {
   const watchRepos = safeRepos.filter(r => r.status === 'watch').length
   const staleRepos = safeRepos.filter(r => r.status === 'stale').length
   const archivedRepos = safeRepos.filter(r => r.status === 'archived').length
+  const unknownRepos = safeRepos.filter(r => r.status === 'unknown').length
   const topLangs = safeLangs.slice(0, 3).map(l => l.name)
   const langConc = topLangs.length && safeLangs.length
-    ? (safeLangs[0].size / safeLangs.reduce((s, l) => s + l.size, 0)) * 100
+    ? safeLangs[0].pct ?? (safeLangs[0].size / safeLangs.reduce((s, l) => s + l.size, 0)) * 100
     : 0
 
   const targetContrib = Math.max(1, (150 / 365) * effectiveWindow)
@@ -203,8 +213,7 @@ function scoreSignals({ user = {}, repos = [], languages = [], contributions = {
     ),
     // Language signal has NO floor — only scores when data is substantive
     languages: topLangs.length > 0 ? Math.min(60, langConc * 0.6) : 0,
-    // Timing only scores when enough samples exist (≥20)
-    timing: (timing.commitsSampled || 0) >= 20
+    timing: timingPeaks(timing)
       ? Math.min(40, ((timing.commitsSampled || 0) / 80) * 40)
       : 0,
   }
@@ -214,12 +223,12 @@ function scoreSignals({ user = {}, repos = [], languages = [], contributions = {
     raw: {
       totalStars, totalForks, followers, totalContrib, activeDays,
       longestStreak, currentStreak, prs, issues, reviews, totalCollab,
-      totalRepos, activeRepos, watchRepos, staleRepos, archivedRepos, topLangs, langConc,
+      totalRepos, activeRepos, watchRepos, staleRepos, archivedRepos, unknownRepos, topLangs, langConc,
       eventsUnavailable, collaborationUnavailable, isTruncated,
       windowDays, effectiveWindow, observedDaysCount: dataQuality?.observedDaysCount ?? null,
       oldestEventDate: coverage.boundaryDate,
       isEstimated,
-      coverage
+      coverage, source: dataQuality?.source, engagementDays: eng?.observationWindowDays
     }
   }
 }
@@ -252,6 +261,12 @@ function insightContributions(raw, subject) {
   const { totalContrib, activeDays, windowDays, coverage, isEstimated } = raw
   if (totalContrib == null || totalContrib === 0) return null
 
+  if (raw.source === 'rest_event_stream') {
+    return `${subject} has an estimated ${fmt(totalContrib)} contributions on ${activeDays} observed dates in the public event sample. Missing dates remain unknown.`
+  }
+  if (raw.source === 'graphql_calendar') {
+    return `GitHub recorded ${fmt(totalContrib)} calendar contributions for ${subject} over ${windowDays} UTC dates.`
+  }
   const isVerified = coverage.isComplete && !isEstimated
   const term = isVerified ? 'verified contributions' : 'observed contributions'
 
@@ -280,7 +295,7 @@ function insightContributions(raw, subject) {
 }
 
 function insightConsistency(raw, subject) {
-  if (raw.eventsUnavailable) return null
+  if (raw.eventsUnavailable || (raw.source && !raw.coverage.isComplete)) return null
   const { activeDays, longestStreak, currentStreak, windowDays, coverage } = raw
   if (activeDays == null || (activeDays === 0 && longestStreak === 0)) return null
   const streakNote = currentStreak > 0
@@ -298,11 +313,11 @@ function insightConsistency(raw, subject) {
   return pick(activeDays, [
     `Contribution cadence reflects ${parts.join(' with ')} over ${periodDesc}.`,
     `Activity records document ${parts.join(' and ')} across ${periodDesc}.`,
-    `${subject}'s commit cadence spans ${parts.join(' and ')} within ${periodDesc}.`,
+    `${subject}'s contribution activity spans ${parts.join(' and ')} within ${periodDesc}.`,
   ])
 }
 
-function insightCollaboration(raw, subject) {
+function insightCollaboration(raw, _subject) {
   if (raw.eventsUnavailable || raw.collaborationUnavailable) return null
   const { prs, issues, reviews, totalCollab } = raw
   if (totalCollab == null || totalCollab === 0) return null
@@ -311,15 +326,11 @@ function insightCollaboration(raw, subject) {
   if (issues > 0) breakdown.push(`${issues} issue${issues !== 1 ? 's' : ''}`)
   if (reviews > 0) breakdown.push(`${reviews} code review${reviews !== 1 ? 's' : ''}`)
 
-  return pick(totalCollab, [
-    `Recorded collaboration activity consists of ${breakdown.join(', ')}.`,
-    `Public collaboration includes ${breakdown.join(', ')} across accessible event streams.`,
-    `${subject}'s collaborative contributions show ${breakdown.join(', ')}.`,
-  ])
+  return `The ${raw.engagementDays}-day public feed recorded ${breakdown.join(', ')} actions.`
 }
 
 function insightNoCollaboration(raw, _subject) {
-  if (raw.eventsUnavailable || raw.collaborationUnavailable) return null
+  if (raw.eventsUnavailable || raw.collaborationUnavailable || raw.source) return null
   // Useful contrast insight when collaboration is zero but contributions exist
   const { totalCollab, totalContrib } = raw
   if (totalCollab == null || totalContrib == null) return null
@@ -328,29 +339,29 @@ function insightNoCollaboration(raw, _subject) {
 }
 
 function insightRepositories(raw, _subject) {
-  const { totalRepos, activeRepos, watchRepos, staleRepos, archivedRepos } = raw
+  const { totalRepos, activeRepos, watchRepos, staleRepos, archivedRepos, unknownRepos } = raw
   if (totalRepos === 0) return null
 
   // All-stale special case: say it plainly, no contradiction
   if (staleRepos === totalRepos && activeRepos === 0 && watchRepos === 0 && archivedRepos === 0) {
     return pick(totalRepos, [
-      `All ${totalRepos} analyzed ${totalRepos === 1 ? 'repository is' : 'repositories are'} currently classified as stale (no activity in over 90 days).`,
-      `The ${totalRepos} repositories in the analysis are all stale, indicating limited recent maintenance.`,
+      `All ${totalRepos} analyzed ${totalRepos === 1 ? 'repository is' : 'repositories are'} currently classified as stale (no push in over 90 days).`,
+      `The ${totalRepos} repositories in the analysis are all stale, with last pushes over 90 days ago.`,
     ])
   }
 
   // All-active special case
   if (activeRepos === totalRepos && watchRepos === 0 && staleRepos === 0 && archivedRepos === 0) {
     return pick(totalRepos, [
-      `All ${totalRepos} analyzed ${totalRepos === 1 ? 'repository is' : 'repositories are'} currently active (updated within the last 30 days).`,
-      `The entire portfolio of ${totalRepos} repositories is actively maintained with recent activity.`,
+      `All ${totalRepos} analyzed ${totalRepos === 1 ? 'repository is' : 'repositories are'} currently active (pushed within the last 30 days).`,
+      `The entire portfolio of ${totalRepos} repositories was pushed within the last 30 days.`,
     ])
   }
 
   // All-watch special case
   if (watchRepos === totalRepos && activeRepos === 0 && staleRepos === 0 && archivedRepos === 0) {
     return pick(totalRepos, [
-      `All ${totalRepos} analyzed ${totalRepos === 1 ? 'repository is' : 'repositories are'} currently under watch (updated within 31–90 days).`,
+      `All ${totalRepos} analyzed ${totalRepos === 1 ? 'repository is' : 'repositories are'} currently under watch (pushed within 31–90 days).`,
     ])
   }
 
@@ -360,6 +371,7 @@ function insightRepositories(raw, _subject) {
   if (watchRepos > 0) parts.push(`${watchRepos} watch`)
   if (staleRepos > 0) parts.push(`${staleRepos} stale`)
   if (archivedRepos > 0) parts.push(`${archivedRepos} archived`)
+  if (unknownRepos > 0) parts.push(`${unknownRepos} with unknown push dates`)
 
   return pick(totalRepos, [
     `Across ${totalRepos} analyzed repositories, the maintenance distribution is ${parts.join(', ')}.`,
@@ -373,6 +385,9 @@ function insightLanguages(raw, _subject) {
   if (topLangs.length === 0) return null
   const primary = topLangs[0]
   const rest = topLangs.slice(1)
+  if (raw.source) {
+    return `${primary} accounts for ${Math.round(langConc * 10) / 10}% of ${raw.isEstimated ? 'repositories by primary language' : 'reported language bytes'}.`
+  }
   const focused = langConc > 60
 
   if (focused) {
@@ -388,22 +403,16 @@ function insightLanguages(raw, _subject) {
 }
 
 function insightTiming(raw, timing, _subject) {
-  if ((timing?.commitsSampled || 0) < 10) return null
-  const topHour = timing.hours.reduce((b, c, i, a) => c > a[b] ? i : b, 0)
-  const topWeekday = timing.weekdays.reduce((b, c, i, a) => c > a[b] ? i : b, 0)
-  const days = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday']
-  return pick(topHour + topWeekday, [
-    `Commit timing peaks around ${String(topHour).padStart(2, '0')}:00 UTC on ${days[topWeekday]}s, based on ${timing.commitsSampled} sampled commits.`,
-    `Based on ${timing.commitsSampled} sampled commits, the primary contribution window is ${String(topHour).padStart(2, '0')}:00 UTC on ${days[topWeekday]}s.`,
-  ])
+  const peak = timingPeaks(timing)
+  return peak ? `Commit sample of ${peak.sampled} · ${timingLabel(peak)}.` : null
 }
 
 function insightNoActivity(raw, subject) {
   if (raw.eventsUnavailable) return null
   const { totalContrib, activeDays } = raw
   if (totalContrib == null || activeDays == null) return null
-  if (totalContrib > 0 || activeDays > 0) return null
-  return `No contribution activity was recorded in the analyzed window for ${subject}; the profile's visibility comes primarily from repository adoption rather than recent commits.`
+  if (totalContrib > 0 || activeDays > 0 || !raw.coverage.isComplete) return null
+  return `No contribution activity was recorded in the analyzed window for ${subject}.`
 }
 
 // ---------------------------------------------------------------------------
@@ -444,7 +453,7 @@ export function generateDeveloperSummary(data) {
   const observationWindowDays = dataQuality?.observationWindowDays ||
     intelligence?.activity?.observationWindowDays ||
     data?.observationWindowDays ||
-    (data?.estimated ? 90 : 365)
+    (data?.estimated ? 30 : 365)
 
   const { signals, raw } = scoreSignals({ user, repos, languages, contributions, timing, observationWindowDays, dataQuality, intelligence, authenticated: data?.authenticated, estimated: data?.estimated })
 
@@ -533,7 +542,7 @@ export function generateDeveloperSummary(data) {
 
 export function extractSummaryMetrics(data = {}) {
   const { repos = [], languages = [], contributions = {}, timing = {}, observationWindowDays, dataQuality, intelligence, authenticated, estimated } = data || {}
-  const windowDays = Math.max(1, Number(observationWindowDays) || Number(intelligence?.activity?.observationWindowDays) || 365)
+  const windowDays = Math.max(1, Number(dataQuality?.observationWindowDays) || Number(observationWindowDays) || Number(intelligence?.activity?.observationWindowDays) || 365)
   const eventsUnavailable = Boolean(dataQuality?.eventsUnavailable)
   const isEstimated = Boolean(dataQuality?.isEstimated || estimated)
 
@@ -551,35 +560,31 @@ export function extractSummaryMetrics(data = {}) {
 
   const actDays = intelligence?.activity?.source === 'graphql_calendar'
     ? intelligence.activity.recordedContributionDaysCount?.value
-    : intelligence?.activity?.observedPublicEventDaysCount?.value
+    : null
 
   const totalContrib = eventsUnavailable
     ? null
-    : (contributions?.total ?? (Array.isArray(contributions?.days) ? contributions.days.reduce((s, d) => s + (d.contributionCount || 0), 0) : null) ?? (intelligence?.activity?.source === 'graphql_calendar' ? intelligence.activity.totalRecordedContributions?.value : null) ?? null)
+    : (contributions?.total ?? (intelligence?.activity?.source === 'graphql_calendar' ? intelligence.activity.totalRecordedContributions?.value : null) ?? null)
   const activeDays = eventsUnavailable ? null : (contributions.activeDays ?? actDays ?? null)
 
   const isVerified = coverage.coverageStatus === 'complete' && !isEstimated
-  const contributionLabel = isVerified ? 'Verified Contributions' : 'Observed Contributions'
+  const contributionLabel = dataQuality?.source === 'rest_event_stream' ? 'Estimated Contributions'
+    : dataQuality?.source === 'graphql_calendar' ? 'Calendar Contributions'
+    : isVerified ? 'Verified Contributions' : 'Observed Contributions'
 
   const totalRepos = safeRepos.length || 0
   const activeRepos = safeRepos.filter(r => r.status === 'active').length
   const watchRepos = safeRepos.filter(r => r.status === 'watch').length
   const staleRepos = safeRepos.filter(r => r.status === 'stale').length
   const archivedRepos = safeRepos.filter(r => r.status === 'archived').length
+  const unknownRepos = safeRepos.filter(r => r.status === 'unknown').length
 
   const totalLangSize = safeLangs.reduce((s, l) => s + (l.size || 0), 0)
   const primaryLang = (safeLangs.length > 0 && totalLangSize > 0)
-    ? { name: safeLangs[0].name, pct: Math.round((safeLangs[0].size / totalLangSize) * 100) }
+    ? { name: safeLangs[0].name, pct: safeLangs[0].pct ?? Math.round((safeLangs[0].size / totalLangSize) * 100) }
     : null
 
-  const sampled = timing?.commitsSampled || 0
-  const timingMetric = (sampled >= 10 && timing?.peakWeekday != null && timing?.peakHour != null)
-    ? {
-      hour: timing.peakHour,
-      weekday: timing.peakWeekday,
-      sampled
-    }
-    : null
+  const timingMetric = timingPeaks(timing)
 
   return {
     contributions: {
@@ -599,7 +604,8 @@ export function extractSummaryMetrics(data = {}) {
       active: activeRepos,
       watch: watchRepos,
       stale: staleRepos,
-      archived: archivedRepos
+      archived: archivedRepos,
+      unknown: unknownRepos
     },
     language: primaryLang,
     timing: timingMetric

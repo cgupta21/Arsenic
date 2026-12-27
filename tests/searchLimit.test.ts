@@ -311,7 +311,7 @@ describe('Unauthenticated Guest Search Limit', () => {
   it('allows authenticated users unlimited searches', async () => {
     const sealedCookie = await sealData(
       {
-        githubUser: { login: 'authedDeveloper', name: 'Authed Dev', avatar_url: 'https://example.com/avatar.png' },
+        githubAccessToken: 'fixture', githubUser: { id: 101, login: 'authedDeveloper', name: 'Authed Dev', avatar_url: 'https://example.com/avatar.png' },
         searchedProfiles: ['dev1', 'dev2', 'dev3'],
         guestSearches: 3
       },
@@ -537,7 +537,7 @@ describe('Comparison Guest Search Limit (/api/compare/:left/:right)', () => {
     setupGitHubCompareMock()
     const sealedCookie = await sealData(
       {
-        githubUser: { login: 'authedUser', name: 'Authed Dev', avatar_url: 'https://example.com/avatar.png' },
+        githubAccessToken: 'fixture', githubUser: { id: 101, login: 'authedUser', name: 'Authed Dev', avatar_url: 'https://example.com/avatar.png' },
         searchedProfiles: ['u1', 'u2', 'u3'],
         guestSearches: 3
       },
@@ -557,7 +557,7 @@ describe('Comparison Guest Search Limit (/api/compare/:left/:right)', () => {
     setupGitHubCompareMock()
     const sealedCookie = await sealData(
       {
-        googleUser: { email: 'dev@gmail.com', name: 'Google Dev', picture: 'https://example.com/pic.png' },
+        googleUser: { id: 'google-subject', login: 'dev@gmail.com', email: 'dev@gmail.com', name: 'Google Dev', avatar_url: 'https://example.com/pic.png' },
         searchedProfiles: ['u1', 'u2', 'u3'],
         guestSearches: 3
       },

@@ -53,6 +53,7 @@ describe('Repository Portfolio Card — Timestamp & Sorting Integrity', () => {
 
       const repo = makeTestRepo({
         pushed_at: ninetyDaysAgoIso,
+        daysSince: 90,
         updated_at: twoDaysAgoIso, // e.g. someone starred it or edited description 2 days ago
         issueRatio: 5.5,
       })

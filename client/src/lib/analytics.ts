@@ -1,3 +1,4 @@
+import { timingPeaks } from '../../../shared/observations'
 import type { Dashboard } from '../types'
 
 export function clamp(value: number, min = 0, max = 100) {
@@ -17,13 +18,14 @@ export function buildInsights(data: Dashboard) {
 
   if (eventsUnavailable || contributions.activeDays == null) {
     insights.push(`Contribution cadence is currently unobserved due to limited public events data.`)
-  } else if (contributions.currentStreak >= 7) {
+  } else if ((contributions.currentStreak ?? 0) >= 7) {
     insights.push(`${user.name || `@${user.login}`} currently has a ${contributions.currentStreak}-day contribution streak.`)
   } else {
-    insights.push(`${user.name || `@${user.login}`} has ${contributions.activeDays} active contribution days in the last ${data.estimated ? '365 days (estimated from public events)' : 'year'}.`)
+    insights.push(`${user.name || `@${user.login}`} has ${contributions.activeDays} active contribution days ${data.estimated ? 'in the public event sample' : 'in the 365-day calendar'}.`)
   }
   if (languages[0]) {
-    insights.push(`${languages[0].name} leads by code volume across the analyzed repositories.`)
+    const unit = data.languageCoverage?.unit === 'repositories' || data.estimated ? 'repositories by primary language' : 'reported language bytes'
+    insights.push(`${languages[0].name} accounts for ${languages[0].pct}% of ${unit}.`)
   }
   const engagement = data.intelligence?.engagement
   if (engagement && engagement.collectionState === 'complete' && !isTruncated && !eventsUnavailable) {
@@ -31,7 +33,7 @@ export function buildInsights(data: Dashboard) {
     const issues = engagement.issueEventActionsCount.value ?? 0
     const reviews = engagement.pullRequestReviewEventActionsCount.value ?? 0
     if (prs + reviews + issues > 0) {
-      insights.push(`Public collaborative activity includes ${prs} pull request actions, ${issues} issue actions and ${reviews} review actions observed.`)
+      insights.push(`The ${engagement.observationWindowDays}-day public feed contains ${prs} pull request actions, ${issues} issue actions and ${reviews} review actions.`)
     }
   }
   const repoBreakdownParts: string[] = []
@@ -59,10 +61,11 @@ export function heatmapCells(days: Dashboard['contributions']['days']) {
 }
 
 export function topTiming(data: Dashboard) {
-  const hourIndex = data.timing.hours.reduce((best, count, index, source) => count > source[best] ? index : best, 0)
-  const dayIndex = data.timing.weekdays.reduce((best, count, index, source) => count > source[best] ? index : best, 0)
-  const days = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday']
-  return { hour: hourIndex, weekday: days[dayIndex] || '—' }
+  return timingPeaks(data.timing)
+}
+
+export function contributionLabel(data: Dashboard) {
+  return data.estimated ? 'Estimated contributions' : 'Calendar contributions'
 }
 
 export function relativeDays(value: string | null | undefined) {
@@ -76,4 +79,4 @@ export const compactNumber = (value: number | null | undefined) => {
   if (value == null) return '—'
   return new Intl.NumberFormat('en', { notation: value > 999 ? 'compact' : 'standard', maximumFractionDigits: 1 }).format(value)
 }
-export const formatDate = (value: string | null) => value ? new Date(value).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' }) : '—'
+export const formatDate = (value: string | null) => value ? new Date(value).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric', timeZone: 'UTC' }) : '—'

@@ -152,7 +152,7 @@ describe('Intelligent Developer Summary — Accuracy, Quality & UI', () => {
           onGenerate: vi.fn(),
         })
       )
-      expect(html).toContain('GitHub Events API coverage begins on 2026-10-25')
+      expect(html).toContain('Oldest public event on 2026-10-25')
       expect(html).toContain('(since 2026-10-25)')
     })
 
@@ -470,7 +470,7 @@ describe('Intelligent Developer Summary — Accuracy, Quality & UI', () => {
 
       // Partial-data notice tag
       expect(html).toContain('summaryNoticeTag')
-      expect(html).toContain('GitHub Events API coverage begins on 2026-06-15')
+      expect(html).toContain('Oldest public event on 2026-06-15')
 
       // Narrative paragraphs & refresh button
       expect(html).toContain('summaryNarrative')
@@ -740,6 +740,7 @@ describe('Intelligent Developer Summary — Accuracy, Quality & UI', () => {
         intelligence: {
           engagement: {
             collectionState: 'complete',
+            observationWindowDays: 30,
             pullRequestEventActionsCount: { value: 15 },
             issueEventActionsCount: { value: 10 },
             pullRequestReviewEventActionsCount: { value: 5 },
@@ -755,7 +756,7 @@ describe('Intelligent Developer Summary — Accuracy, Quality & UI', () => {
         },
       })
       const highInsights = buildInsights(highEngagementData)
-      expect(highInsights).toContain('Public collaborative activity includes 15 pull request actions, 10 issue actions and 5 review actions observed.')
+      expect(highInsights).toContain('The 30-day public feed contains 15 pull request actions, 10 issue actions and 5 review actions.')
       expect(highInsights.some((i: string) => /strong signal/i.test(i))).toBe(false)
       expect(highInsights.some((i: string) => /developing/i.test(i))).toBe(false)
 
@@ -764,6 +765,7 @@ describe('Intelligent Developer Summary — Accuracy, Quality & UI', () => {
         intelligence: {
           engagement: {
             collectionState: 'complete',
+            observationWindowDays: 30,
             pullRequestEventActionsCount: { value: 2 },
             issueEventActionsCount: { value: 1 },
             pullRequestReviewEventActionsCount: { value: 0 },
@@ -779,7 +781,7 @@ describe('Intelligent Developer Summary — Accuracy, Quality & UI', () => {
         },
       })
       const lowInsights = buildInsights(lowEngagementData)
-      expect(lowInsights).toContain('Public collaborative activity includes 2 pull request actions, 1 issue actions and 0 review actions observed.')
+      expect(lowInsights).toContain('The 30-day public feed contains 2 pull request actions, 1 issue actions and 0 review actions.')
       expect(lowInsights.some((i: string) => /strong/i.test(i))).toBe(false)
       expect(lowInsights.some((i: string) => /developing/i.test(i))).toBe(false)
 

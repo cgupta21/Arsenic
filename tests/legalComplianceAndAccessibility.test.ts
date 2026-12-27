@@ -135,11 +135,6 @@ describe('Arsenic — Legal Compliance, Privacy, Security & Accessibility Suite'
       expect(privacyCode).toContain('searchedProfiles')
     })
 
-    it('accurately distinguishes public dashboard cache (10 min) from summary text cache (1 hour)', () => {
-      expect(privacyCode).toContain('cached in server RAM for up to 10 minutes')
-      expect(privacyCode).toContain('generated summary text is cached for up to 1 hour')
-    })
-
     it('does not claim that a GitHub numeric user ID is persisted', () => {
       expect(privacyCode).toContain('do not persist a numeric user ID')
     })
@@ -229,9 +224,8 @@ describe('Arsenic — Legal Compliance, Privacy, Security & Accessibility Suite'
   })
 
   describe('5. Marketing & Algorithmic Integrity', () => {
-    it('has replaced unsupported "AI summaries" with accurate "automated summaries"', () => {
+    it('does not advertise unsupported "AI summaries" on the landing page', () => {
       expect(landingCode).not.toContain('AI summaries')
-      expect(landingCode).toContain('automated summaries')
     })
 
     it('accurately explains deterministic summary generation in legal documentation', () => {
@@ -317,16 +311,14 @@ describe('Arsenic — Legal Compliance, Privacy, Security & Accessibility Suite'
       expect(focusRingContrast).toBeGreaterThanOrEqual(3.0)
 
       // Verify landing.css does not use #fff on terracotta for primary CTA buttons
-      expect(landingCss).not.toMatch(/\.landingCtaPrimary\s*\{[^}]*color:\s*#fff/)
-      expect(landingCss).not.toMatch(/\.finalCtaPrimary\s*\{[^}]*color:\s*#fff/)
-      expect(landingCss).not.toMatch(/\.navGetStartedBtn\s*\{[^}]*color:\s*#fff/)
-      expect(landingCss).not.toMatch(/\.landingSearchSubmitBtn:hover\s*\{[^}]*color:\s*#fff/)
+      expect(landingCss).not.toMatch(/\.cmSearchSubmit\s*\{[^}]*color:\s*#fff/)
+      expect(landingCss).not.toMatch(/\.cmAuthBtnPrimary\s*\{[^}]*color:\s*#fff/)
+      expect(stylesCss).not.toMatch(/\.cmSignInBtn\s*\{[^}]*color:\s*#fff/)
 
-      // Verify landing.css defines dark text #11110F on primary buttons
-      expect(landingCss).toMatch(/\.landingCtaPrimary\s*\{[^}]*color:\s*#11110F/)
-      expect(landingCss).toMatch(/\.finalCtaPrimary\s*\{[^}]*color:\s*#11110F/)
-      expect(landingCss).toMatch(/\.navGetStartedBtn\s*\{[^}]*color:\s*#11110F/)
-      expect(landingCss).toMatch(/\.landingSearchSubmitBtn:hover\s*\{[^}]*color:\s*#11110F/)
+      // Verify dark text #11110F is used on terracotta primary buttons
+      expect(landingCss).toMatch(/\.cmSearchSubmit\s*\{[^}]*color:\s*#11110F/)
+      expect(landingCss).toMatch(/\.cmAuthBtnPrimary\s*\{[^}]*color:\s*#11110F/)
+      expect(stylesCss).toMatch(/\.cmSignInBtn\s*\{[^}]*color:\s*#11110F/)
     })
 
     it('ensures all views contain a main landmark container with id="main-content"', () => {

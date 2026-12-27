@@ -92,7 +92,7 @@ export function PrivacyPolicy({ onBackToHome, onNavigateTo }: LegalPageProps) {
               <div className="calloutBody">
                 <strong>Deterministic, Local Computation (No External AI)</strong>
                 <p>
-                  Developer summaries and health scorecards are generated on-the-fly using deterministic algorithmic rules implemented directly within our own application codebase. We do not transmit profile data to external artificial intelligence (AI) providers, third-party Large Language Models (LLMs), or external machine-learning APIs. All summary synthesis executes locally in our Node.js runtime without transmitting user queries or code telemetry to any third party.
+                  Developer summaries and repository maintenance labels are generated on-the-fly using deterministic algorithmic rules implemented directly within our own application codebase. We do not transmit profile data to external artificial intelligence (AI) providers, third-party Large Language Models (LLMs), or external machine-learning APIs. The Node.js service generates summaries locally and may request fresh inputs from GitHub.
                 </p>
               </div>
             </div>
@@ -114,7 +114,7 @@ export function PrivacyPolicy({ onBackToHome, onNavigateTo }: LegalPageProps) {
             <h3>A. Information Submitted by You</h3>
             <ul>
               <li>
-                <strong>Search Queries:</strong> When you enter a public GitHub username or repository handle, that identifier is used to request public information from the GitHub REST and GraphQL APIs. Search inputs are not saved to a server database.
+                <strong>Search Queries:</strong> When you enter a public GitHub username or profile URL, that identifier is used to request public information from the GitHub REST and GraphQL APIs. Search inputs are not saved to a server database.
               </li>
               <li>
                 <strong>Local Search History:</strong> For your convenience, your last 8 searched handles are saved locally on your device in your browser&apos;s <code>localStorage</code> (key: <code>arsenic-recent-searches</code>). This data stays on your personal device and is never sent automatically to our servers.
@@ -123,7 +123,7 @@ export function PrivacyPolicy({ onBackToHome, onNavigateTo }: LegalPageProps) {
 
             <h3>B. Public GitHub Data Retrieved via API</h3>
             <p>
-              When a profile or repository is analyzed, Arsenic queries GitHub&apos;s public APIs on your behalf to retrieve:
+              When a profile is analyzed, Arsenic queries GitHub&apos;s public APIs on your behalf to retrieve:
             </p>
             <ul>
               <li>Public profile information (username, display name, public bio, public email if shared, avatar URL, follower counts).</li>
@@ -131,7 +131,7 @@ export function PrivacyPolicy({ onBackToHome, onNavigateTo }: LegalPageProps) {
               <li>Public contribution calendar metrics (commit counts, PRs, issue participation).</li>
             </ul>
             <p>
-              This information is already public on GitHub. We process it temporarily in server memory to calculate cadence metrics and render charts. Public repository and profile telemetry is cached in server RAM for up to 10 minutes, and generated summary text is cached for up to 1 hour, to respect GitHub API rate limits and avoid redundant computation. Developer summaries are generated entirely on-server via local deterministic heuristic scoring without sending any data to external AI services; no third party receives input data or metrics during summary generation.
+              This information is already public on GitHub. We process it temporarily in server memory to calculate cadence metrics and render charts. By default, public repository and profile telemetry is fresh for ten minutes, and public summaries are fresh for one hour. Expired public entries may remain in memory until eviction or process exit. Private self-analytics and related summaries bypass these caches. Developer summaries are generated entirely on-server via local deterministic heuristic scoring without sending any data to external AI services; GitHub may receive a profile request when a summary needs fresh data.
             </p>
 
             <h3>C. Authentication &amp; OAuth Data</h3>
@@ -140,10 +140,10 @@ export function PrivacyPolicy({ onBackToHome, onNavigateTo }: LegalPageProps) {
             </p>
             <ul>
               <li>
-                <strong>GitHub OAuth:</strong> We request a minimal read-only scope (<code>read:user</code>). We do not request repository permissions (no <code>repo</code> scope), do not request private email access (no <code>user:email</code> scope), and request zero write permissions. From GitHub&apos;s authorization response, we receive public profile details (username, display name, avatar URL) and a temporary OAuth access token. The token is stored exclusively inside the client&apos;s encrypted, signed HTTP session cookie on your browser; we do not persist a numeric user ID or email record on our servers. The token is used solely to query GitHub with an elevated rate limit (5,000 requests/hour) and to permit GitHub to return aggregate private/internal contribution counts for personal self-analysis when enabled in your GitHub profile settings. Private contribution counts are not guaranteed if disabled in your GitHub account. Arsenic never accesses private repository names, source code, commits, issues, pull requests, or other private repository contents. It is never used to query data on behalf of other users.
+                <strong>GitHub OAuth:</strong> We request a minimal read-only scope (<code>read:user</code>). We do not request repository permissions (no <code>repo</code> scope), do not request private email access (no <code>user:email</code> scope), and request zero write permissions. From GitHub&apos;s authorization response, we receive public profile details (numeric ID, username, display name, avatar URL) and an OAuth access token. Only a verified read:user grant retains that token. The token is stored exclusively inside the client&apos;s encrypted, signed HTTP session cookie on your browser; we do not persist a numeric user ID or email record on our servers. The token is used only for your own profile. We check the account ID and current grant before requesting private self-analytics. GitHub may return aggregate contribution counts according to your visibility settings. Private contribution counts are not guaranteed if disabled in your GitHub account. Arsenic never accesses private repository names, source code, commits, issues, pull requests, or other private repository contents. It is never used to query data on behalf of other users.
               </li>
               <li>
-                <strong>Google OAuth:</strong> We request basic identity scopes (<code>openid, email, profile</code>). We verify your Google identity token and extract your email address, display name, and avatar picture to store in your sealed session cookie. We do not store Google access tokens or OAuth refresh tokens on our servers. This authentication enables you to bypass the unauthenticated guest search limit without granting GitHub account permissions.
+                <strong>Google OAuth:</strong> We request basic identity scopes (<code>openid, email, profile</code>). We verify your Google identity token and extract your email address, display name, and avatar picture to store in your sealed session cookie. We do not store Google access tokens or OAuth refresh tokens on our servers. Google sign-in removes the guest search cap and uses the public GitHub data path. API, summary and service limits still apply. Signing in replaces the previous provider and removes its credentials from the current session.
               </li>
             </ul>
 
@@ -152,7 +152,7 @@ export function PrivacyPolicy({ onBackToHome, onNavigateTo }: LegalPageProps) {
               Like any web application, incoming HTTP requests convey standard technical headers:
             </p>
             <ul>
-              <li><strong>IP Addresses:</strong> Used in server memory to enforce reasonable rate limits (e.g. 90 requests/minute for general routes; unauthenticated guest search caps) and mitigate denial-of-service abuse. IP addresses are not stored in an application database.</li>
+              <li><strong>IP Addresses:</strong> Used in server memory to enforce reasonable rate limits (e.g. 90 requests/minute for general routes) and mitigate denial-of-service abuse. IP addresses are not stored in an application database.</li>
               <li><strong>Origin &amp; Referer Headers:</strong> Checked by our backend to enforce Cross-Origin Resource Sharing (CORS) and Cross-Site Request Forgery (CSRF) defenses.</li>
               <li><strong>Infrastructure Logs:</strong> Hosting and edge routing is provided by Vercel Inc., which automatically processes request headers and serverless function logs according to its standard infrastructure operations and security practices.</li>
             </ul>
@@ -179,7 +179,7 @@ export function PrivacyPolicy({ onBackToHome, onNavigateTo }: LegalPageProps) {
                     <td>Strictly Essential</td>
                     <td>7 days</td>
                     <td>
-                      Stores an encrypted, sealed session payload (using <code>iron-session</code>). For authenticated users: holds identity state (<code>githubUser</code> / <code>googleUser</code>) and temporary GitHub OAuth access token. For unauthenticated guests: holds the guest search count (<code>guestSearches</code>) and list of up to 3 searched profiles (<code>searchedProfiles</code>) to enforce search quotas. Protected by <code>HttpOnly</code>, <code>SameSite=Lax</code>, and <code>Secure</code> flags.
+                      Stores an encrypted, sealed session payload (using <code>iron-session</code>). For authenticated users: holds identity state (<code>githubUser</code> / <code>googleUser</code>) and a GitHub OAuth access token only for a verified read:user grant. For unauthenticated guests: holds the guest search count (<code>guestSearches</code>) and list of up to 3 searched profiles (<code>searchedProfiles</code>) to enforce search quotas. Protected by <code>HttpOnly</code>, <code>SameSite=Lax</code> by default and <code>Secure</code> in production.
                     </td>
                   </tr>
                   <tr>
@@ -187,7 +187,7 @@ export function PrivacyPolicy({ onBackToHome, onNavigateTo }: LegalPageProps) {
                     <td>Strictly Essential</td>
                     <td>10 minutes</td>
                     <td>
-                      Holds a cryptographically signed HMAC nonce during OAuth login handshakes to prevent Cross-Site Request Forgery (CSRF). Cleared immediately once authentication completes.
+                      Holds a sealed OAuth transaction with a ten-minute deadline, provider, state and PKCE verifier. Google also uses a nonce. The transaction is cleared on a verified callback or logout.
                     </td>
                   </tr>
                 </tbody>
@@ -232,16 +232,16 @@ export function PrivacyPolicy({ onBackToHome, onNavigateTo }: LegalPageProps) {
             </p>
             <ul>
               <li>
-                <strong>Stateless Session Cookie Expiration:</strong> Arsenic utilizes <code>iron-session</code> statelessly without a database or centralized server-side session store. All active session state (including authenticated identifiers and temporary OAuth access tokens) is sealed exclusively inside the client&apos;s encrypted browser cookie. Clicking &quot;Sign out&quot; sends a POST request to <code>/auth/logout</code>, clearing the in-memory request reference and setting an expired <code>Set-Cookie</code> header (<code>Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT</code>) instructing your browser to delete the cookie from device storage.
+                <strong>Stateless Session Cookie Expiration:</strong> Arsenic utilizes <code>iron-session</code> statelessly without a database or centralized server-side session store. Authenticated identifiers and retained GitHub access tokens are sealed inside the client&apos;s encrypted browser cookie. Clicking &quot;Sign out&quot; sends a POST request to <code>/auth/logout</code>, clearing the in-memory request reference and setting an expired <code>Set-Cookie</code> header (<code>Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT</code>) instructing your browser to delete the cookie from device storage.
               </li>
               <li>
-                <strong>Scope of Logout:</strong> Expiring the session cookie prevents your browser from sending the sealed session payload on future requests. Logout does <em>not</em> erase copies or information outside Arsenic&apos;s control, such as client-side browser storage (<code>localStorage</code>), third-party identity provider account records (GitHub, Google), or hosting-provider infrastructure records (Vercel).
+                <strong>Scope of Logout:</strong> Sign-out clears the active browser cookies and hides private views, summaries and export targets. Previously copied session cookies can remain valid until expiry or key rotation. Logout does <em>not</em> revoke provider grants or erase downloaded files, shared reports, clipboard contents, local search history, provider records or hosting logs.
               </li>
               <li>
                 <strong>Local Search History (Client-Side Storage):</strong> Logging out does <em>not</em> clear your client-side search history (stored under the key <code>arsenic-recent-searches</code> in your browser&apos;s <code>localStorage</code>). To clear this history, you can manually delete site data or local storage through your browser&apos;s privacy settings (e.g. <em>Settings &rarr; Privacy and security &rarr; Clear browsing data</em>).
               </li>
               <li>
-                <strong>Third-Party Platform Retention &amp; Revocation:</strong> Arsenic cannot independently delete records maintained by external platforms. You can permanently revoke Arsenic&apos;s API access directly within your third-party account settings:
+                <strong>Third-Party Platform Retention &amp; Revocation:</strong> Arsenic cannot independently delete records maintained by external platforms. You can revoke the provider grant in your account settings. This action is separate from Arsenic sign-out and does not immediately invalidate a copied session:
                 <ul>
                   <li>For GitHub: Visit <em>GitHub Settings &rarr; Applications &rarr; Authorized OAuth Apps</em> and revoke Arsenic.</li>
                   <li>For Google: Visit <em>Google Account Security &rarr; Third-party apps with account access</em> and remove Arsenic.</li>
@@ -251,7 +251,7 @@ export function PrivacyPolicy({ onBackToHome, onNavigateTo }: LegalPageProps) {
                 <strong>Hosting Infrastructure Logs:</strong> Hosting and edge routing for Arsenic is operated by Vercel Inc. HTTP request headers, IP routing telemetry, and edge execution logs are processed and retained in accordance with Vercel&apos;s independent infrastructure security and operations policies. Arsenic does not operate a persistent database and cannot modify or purge upstream Vercel platform logs.
               </li>
               <li>
-                <strong>Server RAM Cache:</strong> All temporary GitHub profile and repository telemetry held in server RAM cache automatically expires within 10 minutes, while generated summary text in memory cache expires within 1 hour. Because we operate zero persistent application databases, no long-term user profile records or search dossiers are retained on our servers.
+                <strong>Server RAM Cache:</strong> Public dashboards have a configurable freshness period of ten minutes by default. Public summaries have a one-hour freshness period. Expired entries can remain in RAM until eviction or process exit. Private self-analytics and private-derived summaries are processed during the request and excluded from shared result caches.
               </li>
             </ul>
           </section>

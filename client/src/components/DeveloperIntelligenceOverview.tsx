@@ -1,7 +1,10 @@
 import { useMemo } from 'react'
 import { CheckCircle2, FolderGit2, GitBranch, Sparkles } from 'lucide-react'
 import type { Dashboard } from '../types'
-import { compactNumber, topTiming } from '../lib/analytics'
+import { compactNumber, contributionLabel, topTiming } from '../lib/analytics'
+import { timingLabel } from '../../../shared/observations'
+import { ChartData, DailyChartData } from './ChartData'
+import { dashboardDays } from './ContributionHeatmap'
 
 export interface DeveloperIntelligenceOverviewProps {
   data: Dashboard
@@ -13,7 +16,7 @@ export interface DeveloperIntelligenceOverviewProps {
 }
 
 function getDensityLevelClass(day: { contributionCount: number; isObserved?: boolean } | null, eventsUnavailable?: boolean): string {
-  if (eventsUnavailable || (day && day.isObserved === false)) return 'lvl-unobserved'
+  if (eventsUnavailable || !day || day.isObserved === false) return 'lvl-unobserved'
   if (!day || day.contributionCount <= 0) return 'lvl-0'
   if (day.contributionCount < 2) return 'lvl-1'
   if (day.contributionCount < 5) return 'lvl-2'
@@ -32,7 +35,7 @@ export function DeveloperIntelligenceOverview({
   const user = data.user
   const intelligence = data.intelligence
   const repos = data.repos || []
-  const days = data.contributions?.days || []
+  const days = useMemo(() => dashboardDays(data), [data])
 
   // Top non-fork active repo for title display
   const primaryRepo = useMemo(() => {
@@ -58,48 +61,24 @@ export function DeveloperIntelligenceOverview({
     return repos.filter((r) => !r.fork).length
   }, [intelligence?.maintenance?.repositoryCoverage?.observedNonForkRepos, repos])
 
-  const activeDaysCount = useMemo(() => {
-    if (!intelligence) return data.contributions?.activeDays ?? null
-    if (intelligence.activity.source === 'graphql_calendar') {
-      return intelligence.activity.recordedContributionDaysCount.value
-    }
-    return intelligence.activity.observedPublicEventDaysCount.value
-  }, [intelligence, data.contributions?.activeDays])
-
+  const activeDaysCount = data.contributions.activeDays
   const eventsUnavailable = Boolean(data.dataQuality?.eventsUnavailable)
-
-  // Determine whether genuine positive contribution activity has been demonstrated
-  const hasDemonstratedActivity = useMemo(() => {
-    if (eventsUnavailable) return false
-    const total = data.contributions?.total
-    const activeDays = data.contributions?.activeDays
-    const prs = intelligence?.engagement?.pullRequestEventActionsCount?.value
-    const issues = intelligence?.engagement?.issueEventActionsCount?.value
-    const reviews = intelligence?.engagement?.pullRequestReviewEventActionsCount?.value
-    const hasDayActivity = days.some((d) => (d.contributionCount || 0) > 0)
-    return (
-      (total != null && total > 0) ||
-      (activeDays != null && activeDays > 0) ||
-      (prs != null && prs > 0) ||
-      (issues != null && issues > 0) ||
-      (reviews != null && reviews > 0) ||
-      hasDayActivity
-    )
-  }, [
-    eventsUnavailable,
-    data.contributions?.total,
-    data.contributions?.activeDays,
-    intelligence?.engagement,
-    days,
-  ])
+  const engagement = intelligence?.engagement
+  const activity = intelligence?.activity
+  const prCount = activity?.source === 'graphql_calendar' ? activity.pullRequestContributions?.value
+    : engagement?.collectionState === 'complete' ? engagement.pullRequestEventActionsCount.value : null
+  const prWindow = activity?.source === 'graphql_calendar' ? activity.observationWindowDays : engagement?.observationWindowDays
+  const prRate = prCount != null && prWindow ? (prCount * 7 / prWindow).toFixed(1) : null
+  const reach = intelligence?.reach?.followersCount
+  const reachFollowers = reach ? (reach.state === 'observed' || reach.state === 'zero' ? reach.value : null) : user.followers
 
   // Trend calculation comparing the last 28 days vs prior 28 days (4-week periods)
   const commitTrend = useMemo(() => {
     if (eventsUnavailable || data.contributions.total == null) {
       return { text: 'Telemetry unavailable', positive: false }
     }
-    if (!days.length) {
-      return { text: 'No recent activity', positive: false }
+    if (days.slice(-56).some(day => !day.isObserved)) {
+      return { text: 'Incomplete calendar', positive: false }
     }
     const sorted = [...days].sort((a, b) => a.date.localeCompare(b.date))
     const recent28 = sorted.slice(-28).reduce((sum, d) => sum + (d.contributionCount || 0), 0)
@@ -118,76 +97,12 @@ export function DeveloperIntelligenceOverview({
         positive: true,
       }
     }
-    const prs = intelligence?.engagement?.pullRequestEventActionsCount?.value ?? 0
-    if (prs > 0) {
-      return { text: `${prs} PRs on record`, positive: false }
-    }
     return { text: '0 recent contributions', positive: false }
-  }, [days, intelligence?.engagement?.pullRequestEventActionsCount?.value, eventsUnavailable, data.contributions.total])
+  }, [days, eventsUnavailable, data.contributions.total])
 
-  // PR velocity calculated over weeks in contribution window
-  const prVelocityData = useMemo(() => {
-    const rawPrCount = intelligence?.engagement?.pullRequestEventActionsCount?.value
-    if (eventsUnavailable || rawPrCount == null) {
-      return {
-        velocity: '—',
-        subtext: 'Telemetry unavailable',
-        positive: false,
-      }
-    }
-    const prCount = rawPrCount
-    const weeksCount = data.estimated
-      ? 13 // ~90 days in public fallback mode
-      : days.length > 0
-        ? Math.max(1, Math.round(days.length / 7))
-        : 52
-
-    const velocity = (prCount / weeksCount).toFixed(1)
-    const numericVel = Number(velocity)
-
-    let subtext = 'No recent PRs'
-    let positive = false
-
-    if (numericVel >= 4) {
-      subtext = 'Top 5% velocity'
-      positive = true
-    } else if (numericVel >= 2) {
-      subtext = 'High velocity'
-      positive = true
-    } else if (prCount > 0) {
-      subtext = `${prCount} PR${prCount === 1 ? '' : 's'} in window`
-      positive = false
-    }
-
-    return {
-      velocity,
-      subtext,
-      positive,
-    }
-  }, [intelligence?.engagement?.pullRequestEventActionsCount?.value, data.estimated, days.length, eventsUnavailable])
-
-  // Recent 64 days for the 16x4 desktop / 8x8 mobile density grid
-  const recentDensityDays = useMemo(() => {
-    const sorted = [...days].sort((a, b) => a.date.localeCompare(b.date))
-    const slice = sorted.slice(-64)
-    if (slice.length < 64) {
-      const padCount = 64 - slice.length
-      const pads = Array.from({ length: padCount }, () => null)
-      return [...pads, ...slice]
-    }
-    return slice
-  }, [days])
-
-  // Peak commit timing pattern
-  const timingInfo = useMemo(() => {
-    if (eventsUnavailable) return 'Telemetry unobserved'
-    const peak = topTiming(data)
-    const sampled = data.timing?.commitsSampled ?? 0
-    if (sampled > 0 && peak.hour !== undefined) {
-      return `Peak: ${peak.hour.toString().padStart(2, '0')}:00 UTC · ${peak.weekday}`
-    }
-    return data.estimated ? 'Recent activity (~90 days)' : 'Last 16 weeks'
-  }, [data, eventsUnavailable])
+  const recentDensityDays = days.slice(-64)
+  const peak = topTiming(data)
+  const timingInfo = peak ? timingLabel(peak) : 'No distinct timing peak'
 
   return (
     <div className={`dashboardOverviewWrap ${isSample ? 'landingOverviewWrap' : ''}`}>
@@ -211,8 +126,8 @@ export function DeveloperIntelligenceOverview({
             </span>
             <span className="previewStatusBadge">
               {isSample
-                ? 'Developer Profile • Active'
-                : `${data.authenticated ? 'Authenticated' : 'Public API'} • ${hasActiveRepos ? 'Active' : repos.length === 0 ? 'No Repos' : 'Dormant'}`}
+                ? 'Developer Profile • Sample'
+                : `${data.authenticated ? 'Authenticated' : 'Public API'} • ${repos.length === 0 ? 'No Repos' : `${repos.length} repos`}`}
             </span>
           </div>
           <div className="previewLivePill">
@@ -222,110 +137,39 @@ export function DeveloperIntelligenceOverview({
         </div>
 
         <div className="previewCardBody">
-          {/* Top Score Strip with Transparent Multidimensional Intelligence */}
-          {(() => {
-            const engagement = intelligence?.engagement
-            const isTruncated = Boolean(data.dataQuality?.isTruncated)
-            const isCollabComplete = Boolean(
-              engagement &&
-              engagement.collectionState === 'complete' &&
-              !isTruncated &&
-              !eventsUnavailable
-            )
-
-            const prCollabActions = isCollabComplete ? (engagement?.pullRequestEventActionsCount?.value ?? 0) : 0
-            const reviewCollabActions = isCollabComplete ? (engagement?.pullRequestReviewEventActionsCount?.value ?? 0) : 0
-
-            const isHighVelocity = !eventsUnavailable && isCollabComplete && (
-              prCollabActions >= 8 ||
-              (prVelocityData.velocity !== '—' && Number(prVelocityData.velocity) >= 2)
-            )
-
-            const isActiveCollab = !eventsUnavailable && isCollabComplete && !isHighVelocity && (
-              (prCollabActions + reviewCollabActions) >= 3
-            )
-
-            const isLowCollab = !eventsUnavailable && isCollabComplete && hasDemonstratedActivity && (
-              (prCollabActions + reviewCollabActions) <= 1
-            )
-
-            const reachMetric = intelligence?.reach?.followersCount
-            const isReachObserved = !data.estimated &&
-              reachMetric?.state === 'observed' &&
-              typeof reachMetric.value === 'number' &&
-              Number.isFinite(reachMetric.value)
-            const isHighReach = isReachObserved && reachMetric.value >= 100
-            const reachFollowers = reachMetric?.value ?? user.followers
-
-            return (
-              <div className="previewScoreStrip">
-                <div className="previewScoreMain">
-                  <div className="previewScoreValue" data-testid="overview-health-score">
-                    {activeDaysCount != null ? activeDaysCount : '—'}
-                  </div>
-                  <div className="previewScoreMeta">
-                    <div className="scoreGrade">Active Days Recorded</div>
-                    <div className="scoreSubtext" data-testid="overview-score-breakdown">
-                      {activeDaysCount != null ? `${activeDaysCount} Active Days` : 'Activity Unobserved'} • {nonForkReposCount} Non-Fork Repos • {compactNumber(totalStars)} Stars • {compactNumber(reachFollowers)} Followers
-                    </div>
-                  </div>
-                </div>
-                <div className="previewScoreTags">
-                  {eventsUnavailable ? (
-                    <span className="previewTag tagSand">
-                      <Sparkles size={12} aria-hidden="true" /> Telemetry Partial
-                    </span>
-                  ) : isHighVelocity ? (
-                    <span className="previewTag tagSage">
-                      <CheckCircle2 size={12} aria-hidden="true" /> High Velocity
-                    </span>
-                  ) : isActiveCollab ? (
-                    <span className="previewTag tagSage">
-                      <CheckCircle2 size={12} aria-hidden="true" /> Active Collab
-                    </span>
-                  ) : isLowCollab ? (
-                    <span
-                      className="previewTag tagSand"
-                      title="Limited collaboration signals in observed public activity"
-                    >
-                      <CheckCircle2 size={12} aria-hidden="true" /> Low Collaboration
-                    </span>
-                  ) : null}
-
-                  {eventsUnavailable ? (
-                    hasActiveRepos ? (
-                      <span className="previewTag tagSand">
-                        <GitBranch size={12} aria-hidden="true" /> Active Maintenance
-                      </span>
-                    ) : null
-                  ) : (data.contributions?.currentStreak ?? 0) >= 7 || (activeDaysCount != null && activeDaysCount >= 30) ? (
-                    <span className="previewTag tagSand">
-                      <GitBranch size={12} aria-hidden="true" /> Steady Cadence
-                    </span>
-                  ) : hasActiveRepos ? (
-                    <span className="previewTag tagSand">
-                      <GitBranch size={12} aria-hidden="true" /> Active Maintenance
-                    </span>
-                  ) : null}
-
-                  {data.estimated ? (
-                    <span className="previewTag tagTerracotta">
-                      <Sparkles size={12} aria-hidden="true" /> Public Estimate
-                    </span>
-                  ) : isHighReach ? (
-                    <span className="previewTag tagTerracotta">
-                      <Sparkles size={12} aria-hidden="true" /> High Reach
-                    </span>
-                  ) : null}
+          <div className="previewScoreStrip">
+            <div className="previewScoreMain">
+              <div className="previewScoreValue" data-testid="overview-health-score">
+                {activeDaysCount != null ? activeDaysCount : '—'}
+              </div>
+              <div className="previewScoreMeta">
+                <div className="scoreGrade">Active Days Recorded</div>
+                <div className="scoreSubtext" data-testid="overview-score-breakdown">
+                  {activeDaysCount != null ? `${activeDaysCount} Active Days` : 'Activity Unobserved'} • {nonForkReposCount} Non-Fork Repos • {compactNumber(totalStars)} Stars • {compactNumber(reachFollowers)} Followers
                 </div>
               </div>
-            )
-          })()}
+            </div>
+            <div className="previewScoreTags">
+              {eventsUnavailable ? (
+                <span className="previewTag tagSand"><Sparkles size={12} aria-hidden="true" /> Feed unavailable</span>
+              ) : engagement?.pullRequestReviewEventActionsCount.value ? (
+                <span className="previewTag tagSage">
+                  <CheckCircle2 size={12} aria-hidden="true" /> {engagement.pullRequestReviewEventActionsCount.state === 'partial' ? '≥' : ''}{engagement.pullRequestReviewEventActionsCount.value} review events
+                </span>
+              ) : null}
+              {hasActiveRepos && (
+                <span className="previewTag tagSand"><GitBranch size={12} aria-hidden="true" /> Pushes within 30d</span>
+              )}
+              {data.estimated && (
+                <span className="previewTag tagTerracotta"><Sparkles size={12} aria-hidden="true" /> Public Estimate</span>
+              )}
+            </div>
+          </div>
 
-          {/* Metric Cards Row: Commits & PRs, Active Streak, PR Velocity, Tracked Repos */}
+          {/* Metric Cards Row: Calendar totals, streak, PR frequency and repositories */}
           <div className="previewMetricsGrid">
             <div className="previewMetricItem" data-testid="metric-commits-prs">
-              <span className="metricLabel">Commits & PRs</span>
+              <span className="metricLabel">{contributionLabel(data)}</span>
               <span className="metricVal">{data.contributions.total != null ? data.contributions.total.toLocaleString() : '—'}</span>
               <span className={`metricTrend ${commitTrend.positive ? 'positive' : ''}`}>
                 {commitTrend.text}
@@ -335,22 +179,22 @@ export function DeveloperIntelligenceOverview({
             <div className="previewMetricItem" data-testid="metric-active-streak">
               <span className="metricLabel">Active Streak</span>
               <span className="metricVal">
-                {eventsUnavailable || data.contributions.activeDays == null
+                {eventsUnavailable || data.contributions.currentStreak == null
                   ? '—'
                   : `${data.contributions.currentStreak} ${data.contributions.currentStreak === 1 ? 'Day' : 'Days'}`}
               </span>
               <span className="metricTrend">
-                {eventsUnavailable || data.contributions.activeDays == null
+                {eventsUnavailable || data.contributions.longestStreak == null
                   ? 'Unobserved'
                   : `Longest: ${data.contributions.longestStreak}d`}
               </span>
             </div>
 
             <div className="previewMetricItem" data-testid="metric-pr-velocity">
-              <span className="metricLabel">PR Velocity</span>
-              <span className="metricVal">{prVelocityData.velocity} {prVelocityData.velocity !== '—' ? '/ wk' : ''}</span>
-              <span className={`metricTrend ${prVelocityData.positive ? 'positive' : ''}`}>
-                {prVelocityData.subtext}
+              <span className="metricLabel">{activity?.source === 'graphql_calendar' ? 'PR contributions' : 'PR events'}</span>
+              <span className="metricVal">{prRate ?? '—'} {prRate != null ? '/ wk' : ''}</span>
+              <span className="metricTrend">
+                {prCount != null ? `${prCount} in ${prWindow} days` : 'Rate unavailable'}
               </span>
             </div>
 
@@ -382,19 +226,20 @@ export function DeveloperIntelligenceOverview({
                     eventsUnavailable || (day && day.isObserved === false)
                       ? `${day ? day.date : 'Unobserved'}: Activity unobserved`
                       : day
-                        ? `${day.date}: ${day.contributionCount} contribution${day.contributionCount === 1 ? '' : 's'}`
-                        : 'No recorded activity'
+                        ? `${day.date}: ${day.contributionCount} ${data.estimated ? 'estimated ' : ''}contribution${day.contributionCount === 1 ? '' : 's'}`
+                        : 'Activity unobserved'
                   }
                 />
               ))}
             </div>
+            <DailyChartData days={recentDensityDays} estimated={Boolean(data.estimated)} label="Recent 64-day contribution data" />
           </div>
 
           {/* Language Distribution */}
           {data.languages && data.languages.length > 0 ? (
             <div className="previewSummaryRow">
-              <div className="previewLangBar" role="progressbar" aria-label="Language distribution bar">
-                {data.languages.slice(0, 6).map((lang) => (
+              <div className="previewLangBar" role="img" aria-label={data.estimated ? 'Primary language by repository count' : 'Share of reported language bytes'}>
+                {data.languages.map((lang) => (
                   <div
                     key={lang.name}
                     className="langSegment"
@@ -417,7 +262,15 @@ export function DeveloperIntelligenceOverview({
                     {lang.name} ({lang.pct}%)
                   </span>
                 ))}
+                {data.languageCoverage && data.languageCoverage.omittedPct + data.languageCoverage.unknownPct > 0 && (
+                  <span className="langLegendItem">Other or unknown ({Number((data.languageCoverage.omittedPct + data.languageCoverage.unknownPct).toFixed(1))}%)</span>
+                )}
               </div>
+              <ChartData
+                label="Language distribution data"
+                columns={['Language', data.estimated ? 'Share of repositories' : 'Share of bytes']}
+                rows={data.languages.map(lang => [lang.name, `${lang.pct}%`])}
+              />
             </div>
           ) : (
             <div className="previewSummaryRow">
@@ -431,7 +284,7 @@ export function DeveloperIntelligenceOverview({
           <span className="previewCaption">
             {isSample
               ? (sampleCaption || `Sample analysis based on public developer metrics for @${user.login}`)
-              : `Live developer intelligence for @${user.login} · ${data.authenticated ? 'Authenticated GitHub data' : 'Public API mode'}`}
+              : `Live developer intelligence for @${user.login} · ${data.estimated ? 'Public event estimates' : 'GitHub contribution calendar'}`}
           </span>
           {isSample ? (
             onExplore && (

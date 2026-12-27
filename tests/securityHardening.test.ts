@@ -237,6 +237,7 @@ describe('Mobile Export Hardening & Asset Integrity', () => {
   const rootDir = resolve(__dirname, '..')
   const appCode = readFileSync(resolve(rootDir, 'client/src/App.tsx'), 'utf-8')
   const exportButtonsCode = readFileSync(resolve(rootDir, 'client/src/components/ExportButtons.tsx'), 'utf-8')
+  const pdfWorker = readFileSync(resolve(rootDir, 'client/src/lib/pdfWorker.ts'), 'utf-8')
 
   it('share card avatar image in App.tsx includes crossOrigin="anonymous" to prevent canvas tainting', () => {
     expect(appCode).toMatch(/<img[^>]*src=\{user\.avatar_url\}[^>]*crossOrigin="anonymous"/)
@@ -263,8 +264,10 @@ describe('Mobile Export Hardening & Asset Integrity', () => {
     expect(exportButtonsCode).toContain('Exporting…')
   })
 
-  it('ExportButtons passes canvas directly to jsPDF without allocating an intermediate dataURL', async () => {
-    expect(exportButtonsCode).toContain("pdf.addImage(canvas, 'PNG', 0, 0, width, height)")
+  it('ExportButtons transfers PNG bytes to a terminable PDF worker without a data URL', async () => {
+    expect(exportButtonsCode).toContain('worker.terminate()')
+    expect(exportButtonsCode).toContain('blob.arrayBuffer()')
+    expect(pdfWorker).toContain("pdf.addImage(new Uint8Array(png), 'PNG', 0, 0, width, height)")
     expect(exportButtonsCode).not.toContain("canvas.toDataURL('image/png')")
 
     // Verify jsPDF accepts a canvas object directly and generates a valid PDF
@@ -507,7 +510,10 @@ describe('Production SESSION_SECRET security enforcement', () => {
     })
 
     it('userCanSeePrivate only returns true when session user matches target username exactly (case-insensitive)', () => {
-      const aliceReq = { session: { githubUser: { login: 'Alice' } } }
+      const aliceReq = { session: {
+        githubUser: { id: 101, login: 'Alice' }, githubAccessToken: 'fixture',
+        githubScopes: ['read:user'], hasPrivateContributionsScope: true
+      } }
       expect(userCanSeePrivate(aliceReq, 'Alice')).toBe(true)
       expect(userCanSeePrivate(aliceReq, 'alice')).toBe(true)
       expect(userCanSeePrivate(aliceReq, 'Bob')).toBe(false)
@@ -521,7 +527,7 @@ describe('Production SESSION_SECRET security enforcement', () => {
       const aliceReq = {
         session: {
           githubAccessToken: aliceToken,
-          githubUser: { login: 'Alice' },
+          githubUser: { id: 101, login: 'Alice' },
         },
       }
 
@@ -549,8 +555,9 @@ describe('Production SESSION_SECRET security enforcement', () => {
       const secret = resolveSessionSecret(process.env)
       const sealed = await sealData(
         {
-          githubUser: { login, name: `${login} Display Name`, avatar_url: `https://avatars.githubusercontent.com/${login}` },
+          githubUser: { id: 101, login, name: `${login} Display Name`, avatar_url: `https://avatars.githubusercontent.com/${login}` },
           githubAccessToken: accessToken,
+          githubScopes: ['read:user'], hasPrivateContributionsScope: true,
         },
         { password: secret, ttl: 7 * 24 * 3600 }
       )
@@ -562,7 +569,8 @@ describe('Production SESSION_SECRET security enforcement', () => {
      * or fetch(new Request(url, { headers })), capturing url, normalized headers, and body.
      */
     function setupMockGitHubUpstream(
-      recordRequest: (url: string, headers: Record<string, string>, bodyObj: Record<string, unknown> | null) => void
+      recordRequest: (url: string, headers: Record<string, string>, bodyObj: Record<string, unknown> | null) => void,
+      selfLogin: string
     ) {
       const originalFetch = globalThis.fetch
       return vi.spyOn(globalThis, 'fetch').mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -622,11 +630,15 @@ describe('Production SESSION_SECRET security enforcement', () => {
           }
           recordRequest(urlStr, hdrs, parsedBody)
 
+          if (urlStr.endsWith('/user')) {
+            return Response.json({ id: 101, login: selfLogin }, { headers: { 'X-OAuth-Scopes': 'read:user' } })
+          }
           if (urlStr.includes('/graphql')) {
             const login = (parsedBody?.variables as Record<string, string> | undefined)?.login || 'mockuser'
             const mockGraphQLPayload = {
               data: {
                 user: {
+                  databaseId: login.toLowerCase() === selfLogin.toLowerCase() ? 101 : 102,
                   login,
                   name: `${login} Name`,
                   avatarUrl: `https://avatars.githubusercontent.com/${login}`,
@@ -710,7 +722,7 @@ describe('Production SESSION_SECRET security enforcement', () => {
           headers,
           login: (bodyObj?.variables as Record<string, string> | undefined)?.login,
         })
-      })
+      }, aliceLogin)
 
       try {
         const res = await inProcessFetch(`/api/dashboard/${bobLogin}`, {
@@ -767,7 +779,7 @@ describe('Production SESSION_SECRET security enforcement', () => {
           headers,
           login: (bodyObj?.variables as Record<string, string> | undefined)?.login,
         })
-      })
+      }, aliceLogin)
 
       try {
         const res = await inProcessFetch(`/api/dashboard/${aliceLogin}`, {
@@ -813,7 +825,7 @@ describe('Production SESSION_SECRET security enforcement', () => {
           headers,
           login: (bodyObj?.variables as Record<string, string> | undefined)?.login,
         })
-      })
+      }, aliceLogin)
 
       try {
         const res = await inProcessFetch(`/api/compare/${aliceLogin}/${bobLogin}`, {

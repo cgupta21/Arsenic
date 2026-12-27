@@ -105,7 +105,7 @@ export function CookiePolicy({ onBackToHome, onNavigateTo }: LegalPageProps) {
                     <td>7 days</td>
                     <td>
                       <p>
-                        <strong>Authentication State &amp; Guest Quota:</strong> Stores an encrypted, integrity-protected session payload sealed via <code>iron-session</code>. For authenticated users, it holds verified user identity state and the temporary GitHub OAuth access token. For unauthenticated visitors, it holds the count of free searches performed (<code>guestSearches</code>) and up to 3 searched developer handles (<code>searchedProfiles</code>) to enforce guest search quotas.
+                        <strong>Authentication State &amp; Guest Quota:</strong> Stores an encrypted, integrity-protected session payload sealed via <code>iron-session</code>. For authenticated users, it holds verified user identity state and the GitHub OAuth access token only for a verified read:user grant. For unauthenticated visitors, it holds the count of free searches performed (<code>guestSearches</code>) and up to 3 searched developer handles (<code>searchedProfiles</code>) to enforce guest search quotas.
                       </p>
                       <p>
                         <strong>Security Flags:</strong> <code>HttpOnly</code> (inaccessible to client JavaScript to mitigate XSS attacks), <code>SameSite=Lax</code> (prevents CSRF token leaks), <code>Secure</code> in production environments (ensures transmission exclusively over encrypted HTTPS connections), and <code>Path=/</code>.
@@ -116,13 +116,13 @@ export function CookiePolicy({ onBackToHome, onNavigateTo }: LegalPageProps) {
                     <td><code>oauth_state</code></td>
                     <td>Strictly Essential</td>
                     <td>First-Party (Arsenic)</td>
-                    <td>10 minutes (or until login completes)</td>
+                    <td>10 minutes (or until a verified callback or logout)</td>
                     <td>
                       <p>
-                        <strong>OAuth CSRF Protection:</strong> A short-lived, cryptographically signed HMAC nonce set during GitHub and Google OAuth handshakes to ensure that authentication responses originate from your deliberate login request.
+                        <strong>OAuth CSRF Protection:</strong> A sealed, short-lived transaction binds the provider, state, callback and PKCE verifier. Google also uses an identity nonce. The transaction expires after ten minutes even when mirrored in the session.
                       </p>
                       <p>
-                        <strong>Security Flags:</strong> <code>HttpOnly</code>, <code>SameSite=Lax</code>, <code>Secure</code> in production, and <code>Path=/</code>. Cleared immediately once the OAuth callback is verified.
+                        <strong>Security Flags:</strong> <code>HttpOnly</code>, <code>SameSite=Lax</code>, <code>Secure</code> in production, and <code>Path=/</code>. Cleared on a verified callback or logout.
                       </p>
                     </td>
                   </tr>
@@ -152,7 +152,7 @@ export function CookiePolicy({ onBackToHome, onNavigateTo }: LegalPageProps) {
                     <td><code>window.localStorage</code></td>
                     <td>Persistent on device until cleared</td>
                     <td>
-                      Stores the list of up to 8 recently searched developer handles (e.g. <code>cgupta21</code>, <code>torvalds</code>) so you can quickly revisit them. This data remains 100% on your local device and is never uploaded automatically to our servers. You can clear it at any time by clearing your browser cache or site data.
+                      Stores the list of up to 8 recently searched developer handles (e.g. <code>cgupta21</code>, <code>torvalds</code>) so you can quickly revisit them. This data remains 100% on your local device and is never uploaded automatically to our servers. You can clear it at any time by clearing your browser’s site data.
                     </td>
                   </tr>
                 </tbody>
@@ -201,7 +201,7 @@ export function CookiePolicy({ onBackToHome, onNavigateTo }: LegalPageProps) {
               <li><strong>Edge:</strong> Settings &rarr; Cookies and site permissions &rarr; Manage and delete cookies and site data.</li>
             </ul>
             <p>
-              <em>Consequences of Disabling Cookies:</em> If you configure your browser to block all cookies: (1) you will be unable to log in with GitHub or Google because the essential <code>session</code> and <code>oauth_state</code> cookies cannot be set; and (2) guest search rate limiting will default to IP-based protections, potentially limiting repeated searches from shared network environments. Local search history will remain accessible unless local storage is also disabled.
+              <em>Consequences of Disabling Cookies:</em> If you configure your browser to block all cookies: (1) you will be unable to log in with GitHub or Google because the essential <code>session</code> and <code>oauth_state</code> cookies cannot be set; and (2) the guest counter cannot persist. The guest allowance uses session cookies. Separate IP-based service limits still apply and can affect shared networks. Local search history will remain accessible unless local storage is also disabled.
             </p>
           </section>
 

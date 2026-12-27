@@ -23,6 +23,7 @@ function inProcessFetch(
         method: options.method ?? 'GET',
         headers: {
           Origin: 'http://127.0.0.1:5173',
+          'x-forwarded-host': '127.0.0.1:5173',
           ...(options.headers ?? {}),
         },
         body: options.body,
@@ -65,14 +66,22 @@ function inProcessFetch(
   })
 }
 
+async function sealTransaction(state: string, provider = 'github', password = SESSION_PASSWORD) {
+  return sealData({
+    state, provider, issuedAt: Date.now(), browser: crypto.randomUUID(),
+    redirectUri: 'http://127.0.0.1:5173/auth/' + provider + '/callback',
+    frontendOrigin: 'http://127.0.0.1:5173',
+    verifier: crypto.randomBytes(32).toString('base64url'), nonce: crypto.randomBytes(24).toString('hex')
+  }, { password, ttl: 600 })
+}
+
 function generateSignedState(state: string, secret = SESSION_PASSWORD) {
   const sig = crypto.createHmac('sha256', secret).update(state).digest('hex')
   return `${state}.${sig}`
 }
 
-function createSignedStateCookie(state: string, secret = SESSION_PASSWORD) {
-  const signed = generateSignedState(state, secret)
-  return `oauth_state=${encodeURIComponent(signed)}`
+async function createSignedStateCookie(state: string) {
+  return 'oauth_state=' + await sealTransaction(state)
 }
 
 async function createSessionWithOAuthState(signedState: string, secret = SESSION_PASSWORD) {
@@ -87,20 +96,20 @@ describe('OAuth State Helpers — Dual Cookie & Session Persistence', () => {
 
   it('validates state correctly when only cookie persistence is provided', async () => {
     const state = crypto.randomBytes(24).toString('hex')
-    const cookie = createSignedStateCookie(state)
+    const cookie = await createSignedStateCookie(state)
     const req = { headers: { cookie } }
     const setHeaderMock = vi.fn()
     const getHeaderMock = vi.fn().mockReturnValue(undefined)
     const res = { setHeader: setHeaderMock, getHeader: getHeaderMock }
 
-    const result = await consumeOAuthState(req, res, state)
+    const result = await consumeOAuthState(req, res, state, 'github')
     expect(result.ok).toBe(true)
     expect(result.state).toBe(state)
   })
 
   it('validates state correctly when only session persistence is provided', async () => {
     const state = crypto.randomBytes(24).toString('hex')
-    const signedState = generateSignedState(state)
+    const signedState = await sealTransaction(state)
     const req = {
       headers: {},
       session: {
@@ -110,7 +119,7 @@ describe('OAuth State Helpers — Dual Cookie & Session Persistence', () => {
     }
     const res = { setHeader: vi.fn(), getHeader: vi.fn() }
 
-    const result = await consumeOAuthState(req, res, state)
+    const result = await consumeOAuthState(req, res, state, 'github')
     expect(result.ok).toBe(true)
     expect(result.state).toBe(state)
     // Verify session state was cleared
@@ -120,7 +129,7 @@ describe('OAuth State Helpers — Dual Cookie & Session Persistence', () => {
 
   it('validates state correctly when both cookie and session persistence are present', async () => {
     const state = crypto.randomBytes(24).toString('hex')
-    const signedState = generateSignedState(state)
+    const signedState = await sealTransaction(state)
     const cookie = `oauth_state=${signedState}`
     const req = {
       headers: { cookie },
@@ -131,7 +140,7 @@ describe('OAuth State Helpers — Dual Cookie & Session Persistence', () => {
     }
     const res = { setHeader: vi.fn(), getHeader: vi.fn() }
 
-    const result = await consumeOAuthState(req, res, state)
+    const result = await consumeOAuthState(req, res, state, 'github')
     expect(result.ok).toBe(true)
     expect(result.state).toBe(state)
     expect(req.session.oauthState).toBeUndefined()
@@ -139,7 +148,7 @@ describe('OAuth State Helpers — Dual Cookie & Session Persistence', () => {
 
   it('rejects when state in query parameter does not match cookie or session', async () => {
     const state = crypto.randomBytes(24).toString('hex')
-    const signedState = generateSignedState(state)
+    const signedState = await sealTransaction(state)
     const cookie = `oauth_state=${signedState}`
     const req = {
       headers: { cookie },
@@ -147,34 +156,34 @@ describe('OAuth State Helpers — Dual Cookie & Session Persistence', () => {
     }
     const res = { setHeader: vi.fn(), getHeader: vi.fn() }
 
-    const result = await consumeOAuthState(req, res, 'different_tampered_state')
+    const result = await consumeOAuthState(req, res, 'different_tampered_state', 'github')
     expect(result.ok).toBe(false)
   })
 
   it('rejects when HMAC signature is forged or signed with wrong secret', async () => {
     const state = crypto.randomBytes(24).toString('hex')
-    const forgedState = generateSignedState(state, 'wrong-secret-key-that-does-not-match-at-all!!')
+    const forgedState = await sealTransaction(state, 'github', 'wrong-secret-key-that-does-not-match-at-all!!')
     const cookie = `oauth_state=${forgedState}`
     const req = { headers: { cookie } }
     const res = { setHeader: vi.fn(), getHeader: vi.fn() }
 
-    const result = await consumeOAuthState(req, res, state)
+    const result = await consumeOAuthState(req, res, state, 'github')
     expect(result.ok).toBe(false)
   })
 
   it('rejects missing or empty state parameters', async () => {
     const state = crypto.randomBytes(24).toString('hex')
-    const cookie = createSignedStateCookie(state)
+    const cookie = await createSignedStateCookie(state)
     const res = { setHeader: vi.fn(), getHeader: vi.fn() }
 
-    expect((await consumeOAuthState({ headers: { cookie } }, res, '')).ok).toBe(false)
-    expect((await consumeOAuthState({ headers: { cookie } }, res, undefined as unknown as string)).ok).toBe(false)
-    expect((await consumeOAuthState({ headers: {} }, res, state)).ok).toBe(false)
+    expect((await consumeOAuthState({ headers: { cookie } }, res, '', 'github')).ok).toBe(false)
+    expect((await consumeOAuthState({ headers: { cookie } }, res, undefined as unknown as string, 'github')).ok).toBe(false)
+    expect((await consumeOAuthState({ headers: {} }, res, state, 'github')).ok).toBe(false)
   })
 
   it('prevents replay attacks: state can only be consumed once', async () => {
     const state = crypto.randomBytes(24).toString('hex')
-    const signedState = generateSignedState(state)
+    const signedState = await sealTransaction(state)
     const session = {
       oauthState: signedState,
       save: vi.fn().mockResolvedValue(undefined),
@@ -186,12 +195,12 @@ describe('OAuth State Helpers — Dual Cookie & Session Persistence', () => {
     const res = { setHeader: vi.fn(), getHeader: vi.fn() }
 
     // First consumption succeeds
-    const first = await consumeOAuthState(req, res, state)
+    const first = await consumeOAuthState(req, res, state, 'github')
     expect(first.ok).toBe(true)
 
     // Second consumption with the now-cleared session fails
     req.headers.cookie = ''
-    const second = await consumeOAuthState(req, res, state)
+    const second = await consumeOAuthState(req, res, state, 'github')
     expect(second.ok).toBe(false)
   })
 })
@@ -247,7 +256,7 @@ describe('GitHub OAuth Flow — Initiation and Callback', () => {
 
   it('GET /auth/github/callback rejects mismatched state with 400', async () => {
     const state = crypto.randomBytes(24).toString('hex')
-    const cookie = createSignedStateCookie(state)
+    const cookie = await createSignedStateCookie(state)
     const res = await inProcessFetch('/auth/github/callback?code=test_code&state=mismatched_state', {
       headers: { Cookie: cookie },
     })
@@ -260,7 +269,7 @@ describe('GitHub OAuth Flow — Initiation and Callback', () => {
     process.env.GITHUB_CLIENT_SECRET = 'test-github-client-secret'
 
     const state = crypto.randomBytes(24).toString('hex')
-    const signedState = generateSignedState(state)
+    const signedState = await sealTransaction(state)
     const sessionCookie = await createSessionWithOAuthState(signedState)
 
     // Mock fetch for token exchange so callback succeeds after state validation
@@ -275,7 +284,7 @@ describe('GitHub OAuth Flow — Initiation and Callback', () => {
       }
       if (url.includes('api.github.com/user')) {
         return new Response(
-          JSON.stringify({ login: 'octocat', name: 'The Octocat', avatar_url: 'https://avatars.githubusercontent.com/u/583231' }),
+          JSON.stringify({ id: 100, login: 'octocat', name: 'The Octocat', avatar_url: 'https://avatars.githubusercontent.com/u/583231' }),
           { status: 200, headers: { 'Content-Type': 'application/json' } }
         )
       }
@@ -326,7 +335,7 @@ describe('Google OAuth Flow — Initiation and Callback with Dual Persistence', 
     process.env.GOOGLE_CLIENT_SECRET = 'test-google-secret'
 
     const state = crypto.randomBytes(24).toString('hex')
-    const signedState = generateSignedState(state)
+    const signedState = await sealTransaction(state, 'google')
     const sessionCookie = await createSessionWithOAuthState(signedState)
 
     const origFetch = globalThis.fetch
@@ -559,9 +568,11 @@ describe('Post-Login Redirect & Authenticated Dashboard State Regression Tests',
     process.env.GOOGLE_CLIENT_ID = 'test-google-id'
     process.env.GOOGLE_CLIENT_SECRET = 'test-google-secret'
 
-    const res = await inProcessFetch('/auth/google/callback?error=access_denied&state=mock_state', {
+    const state = crypto.randomBytes(24).toString('hex')
+    const res = await inProcessFetch('/auth/google/callback?error=access_denied&state=' + state, {
       headers: {
         Referer: 'http://127.0.0.1:5173/register',
+        Cookie: 'oauth_state=' + await sealTransaction(state, 'google'),
       },
     })
     expect(res.status).toBe(302)
@@ -646,12 +657,7 @@ describe('GitHub OAuth Scope Validation & Private Contribution Capability', () =
     process.env.GITHUB_CLIENT_SECRET = 'test-github-client-secret'
 
     const state = crypto.randomBytes(24).toString('hex')
-    const signedState = crypto.createHmac('sha256', SESSION_PASSWORD).update(state).digest('hex')
-    const sealed = await sealData(
-      { oauthState: `${state}.${signedState}` },
-      { password: SESSION_PASSWORD, ttl: 600 }
-    )
-    const sessionCookie = `session=${sealed}`
+    const sessionCookie = await createSessionWithOAuthState(await sealTransaction(state))
 
     const origFetch = globalThis.fetch
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input: unknown, init?: unknown) => {
@@ -664,7 +670,7 @@ describe('GitHub OAuth Scope Validation & Private Contribution Capability', () =
       }
       if (url.includes('api.github.com/user')) {
         return new Response(
-          JSON.stringify({ login: 'alice', name: 'Alice Dev', avatar_url: 'https://avatars.githubusercontent.com/u/1' }),
+          JSON.stringify({ id: 101, login: 'alice', name: 'Alice Dev', avatar_url: 'https://avatars.githubusercontent.com/u/1' }),
           { status: 200, headers: { 'Content-Type': 'application/json' } }
         )
       }
@@ -695,12 +701,7 @@ describe('GitHub OAuth Scope Validation & Private Contribution Capability', () =
     process.env.GITHUB_CLIENT_SECRET = 'test-github-client-secret'
 
     const state = crypto.randomBytes(24).toString('hex')
-    const signedState = crypto.createHmac('sha256', SESSION_PASSWORD).update(state).digest('hex')
-    const sealed = await sealData(
-      { oauthState: `${state}.${signedState}` },
-      { password: SESSION_PASSWORD, ttl: 600 }
-    )
-    const sessionCookie = `session=${sealed}`
+    const sessionCookie = await createSessionWithOAuthState(await sealTransaction(state))
 
     const origFetch = globalThis.fetch
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input: unknown, init?: unknown) => {
@@ -714,7 +715,7 @@ describe('GitHub OAuth Scope Validation & Private Contribution Capability', () =
       }
       if (url.includes('api.github.com/user')) {
         return new Response(
-          JSON.stringify({ login: 'bob', name: 'Bob Dev', avatar_url: 'https://avatars.githubusercontent.com/u/2' }),
+          JSON.stringify({ id: 103, login: 'bob', name: 'Bob Dev', avatar_url: 'https://avatars.githubusercontent.com/u/2' }),
           { status: 200, headers: { 'Content-Type': 'application/json' } }
         )
       }
@@ -743,7 +744,7 @@ describe('GitHub OAuth Scope Validation & Private Contribution Capability', () =
   it('userCanSeePrivate returns false when hasPrivateContributionsScope is explicitly false', () => {
     const sessionWithoutScope = {
       session: {
-        githubUser: { login: 'alice' },
+        githubUser: { id: 101, login: 'alice' },
         githubAccessToken: 'gho_no_scope',
         hasPrivateContributionsScope: false
       }
@@ -752,8 +753,9 @@ describe('GitHub OAuth Scope Validation & Private Contribution Capability', () =
 
     const sessionWithScope = {
       session: {
-        githubUser: { login: 'alice' },
+        githubUser: { id: 101, login: 'alice' },
         githubAccessToken: 'gho_with_scope',
+        githubScopes: ['read:user'],
         hasPrivateContributionsScope: true
       }
     }
@@ -771,7 +773,7 @@ describe('GitHub OAuth Scope Validation & Private Contribution Capability', () =
     const aliceToken = 'gho_alice_token'
     const session = {
       session: {
-        githubUser: { login: 'alice' },
+        githubUser: { id: 101, login: 'alice' },
         githubAccessToken: aliceToken,
         hasPrivateContributionsScope: false
       }
@@ -793,8 +795,9 @@ describe('GitHub OAuth Scope Validation & Private Contribution Capability', () =
   it('dashboard endpoint returns accurate private contribution status: included for positive counts, zero_or_hidden for zero', async () => {
     const sealedPositive = await sealData(
       {
-        githubUser: { login: 'alice' },
+        githubUser: { id: 101, login: 'alice' },
         githubAccessToken: 'gho_alice_token',
+        githubScopes: ['read:user'],
         hasPrivateContributionsScope: true
       },
       { password: SESSION_PASSWORD, ttl: 600 }
@@ -804,11 +807,17 @@ describe('GitHub OAuth Scope Validation & Private Contribution Capability', () =
     // 1. Positive private contribution count
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input: unknown, init?: unknown) => {
       const url = String(input)
+      if (url.endsWith('/user')) {
+        const login = new Headers((init as RequestInit)?.headers).get('authorization')?.includes('zero') ? 'alicezero' : 'alice'
+        return Response.json({ id: login === 'alice' ? 101 : 102, login }, { headers: { 'X-OAuth-Scopes': 'read:user' } })
+      }
+      if (url.endsWith('/events/public') || url.includes('/commits?')) return Response.json([])
       if (url.includes('api.github.com/graphql')) {
         return new Response(
           JSON.stringify({
             data: {
               user: {
+                databaseId: 101,
                 login: 'alice',
                 name: 'Alice',
                 avatarUrl: 'https://example.com/avatar.png',
@@ -873,8 +882,9 @@ describe('GitHub OAuth Scope Validation & Private Contribution Capability', () =
     // 2. Zero private contributions (status becomes 'zero_or_hidden' without asserting visibility setting is off)
     const sealedZero = await sealData(
       {
-        githubUser: { login: 'alicezero' },
+        githubUser: { id: 102, login: 'alicezero' },
         githubAccessToken: 'gho_alice_zero_token',
+        githubScopes: ['read:user'],
         hasPrivateContributionsScope: true
       },
       { password: SESSION_PASSWORD, ttl: 600 }
@@ -882,11 +892,17 @@ describe('GitHub OAuth Scope Validation & Private Contribution Capability', () =
 
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input: unknown, init?: unknown) => {
       const url = String(input)
+      if (url.endsWith('/user')) {
+        const login = new Headers((init as RequestInit)?.headers).get('authorization')?.includes('zero') ? 'alicezero' : 'alice'
+        return Response.json({ id: login === 'alice' ? 101 : 102, login }, { headers: { 'X-OAuth-Scopes': 'read:user' } })
+      }
+      if (url.endsWith('/events/public') || url.includes('/commits?')) return Response.json([])
       if (url.includes('api.github.com/graphql')) {
         return new Response(
           JSON.stringify({
             data: {
               user: {
+                databaseId: 102,
                 login: 'alicezero',
                 name: 'Alice Zero',
                 avatarUrl: 'https://example.com/avatar.png',
@@ -936,7 +952,7 @@ describe('GitHub OAuth Scope Validation & Private Contribution Capability', () =
   it('public profile analysis continues working normally when private contribution analytics are unavailable', async () => {
     const sealedNoScope = await sealData(
       {
-        githubUser: { login: 'bob' },
+        githubUser: { id: 103, login: 'bob' },
         githubAccessToken: 'gho_bob_no_scope_token',
         hasPrivateContributionsScope: false
       },
@@ -946,6 +962,13 @@ describe('GitHub OAuth Scope Validation & Private Contribution Capability', () =
     const origFetch = globalThis.fetch
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input: unknown, init?: unknown) => {
       const url = String(input)
+      if (url.endsWith('/user')) {
+        const login = new Headers((init as RequestInit)?.headers).get('authorization')?.includes('zero') ? 'alicezero' : 'alice'
+        return Response.json({ id: login === 'alice' ? 101 : 102, login }, { headers: { 'X-OAuth-Scopes': 'read:user' } })
+      }
+      if (url.endsWith('/events/public') || url.includes('/commits?')) return Response.json([])
+      if (url.endsWith('/users/bob')) return Response.json({ login: 'bob', public_repos: 1 })
+      if (url.includes('/users/bob/repos?')) return Response.json([{ name: 'public-tool', fork: false }])
       if (url.includes('api.github.com/graphql')) {
         return new Response(
           JSON.stringify({

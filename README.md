@@ -78,9 +78,9 @@ A normal GitHub profile shows pinned repositories and a grid of green squares. I
 ## Features
 
 ### Contribution Analytics
-- 365-day contribution heatmap, like GitHub's calendar
-- Current and longest contribution streaks
-- Peak commit hour and weekday, based on sampled commits
+- 365 UTC dates for the GitHub calendar. Public feeds show estimated contributions on observed dates only.
+- Current and longest contribution streaks for complete calendars
+- Separate peak commit hour and weekday when at least ten valid samples support a unique peak
 - Clear labels that separate verified data from estimates, so missing days are never shown as "zero activity"
 
 ### Repository Insights
@@ -89,13 +89,14 @@ A normal GitHub profile shows pinned repositories and a grid of green squares. I
   - **Watch:** pushed 31 to 90 days ago
   - **Stale:** no push for over 90 days
   - **Archived:** archived on GitHub
-- Open issue ratio for each repository
-- Language breakdown by code volume
+  - **Unknown:** missing, invalid or future push date
+- Open issues divided by stars plus forks plus one, expressed as a percentage. REST counts include open pull requests.
+- GraphQL language shares by reported bytes. REST shares by repository count and primary language.
 - Sort by recent push, stars, or language
 
 ### Developer Comparison
-- Compare any two GitHub users side by side
-- See differences in repositories, contributions, languages, and activity
+- Compare two GitHub profiles side by side
+- Compare repository status, contribution activity and other available metrics
 - Category leaders are highlighted, and the comparison is only fair when both users have the same observation window
 
 ### Developer Summary
@@ -108,18 +109,18 @@ A normal GitHub profile shows pinned repositories and a grid of green squares. I
 - Shareable profile links with rich previews on LinkedIn, Twitter, Discord, and Slack
 
 ### Sign-in (Optional)
-- **Guests** can search 3 profiles per session with no account
-- **GitHub** or **Google** sign-in unlocks higher rate limits and the full 1-year contribution calendar
+- **Guests** can analyze three distinct profiles per session across dashboards, comparisons and summaries
+- **GitHub** or **Google** sign-in removes the guest search cap. Service, summary and API limits still apply. Only verified GitHub self-analysis with `read:user` can use a personal credential. Google and other public requests use the shared server token when configured or public REST estimates otherwise.
 - Only read-only access is requested (`read:user`), never repository write access
 
 ---
 
 ## How It Works
 
-1. You search a username in the React app.
+1. You search a GitHub username or profile URL in the React app.
 2. The Express backend fetches data from the GitHub REST and GraphQL APIs.
 3. The backend cleans and analyses the data (contributions, repositories, languages).
-4. Results are cached for 10 minutes, and duplicate requests are merged.
+4. Public dashboards default to ten minutes of freshness and public summaries to one hour. Identical public requests can share work. Expired entries may remain in memory until eviction. Private self-analysis and its summaries bypass shared caches.
 5. The dashboard shows the final insights in your browser.
 
 ```text
@@ -175,7 +176,7 @@ React + TypeScript (Vite)
    # Windows (PowerShell)
    Copy-Item .env.example .env
    ```
-   The app runs without any keys, but adding a `GITHUB_TOKEN` raises the GitHub limit from 60 to 5,000 requests per hour.
+   Local public requests can use unauthenticated REST estimates. A public-only `GITHUB_TOKEN` supplies a shared upstream budget and allows GraphQL calendar requests when available.
 
 4. **Start the development server**
    ```bash
@@ -196,7 +197,7 @@ React + TypeScript (Vite)
 | Variable | Required | Purpose |
 |:---|:---:|:---|
 | `SESSION_SECRET` | In production | Random 32+ character string that encrypts session cookies |
-| `GITHUB_TOKEN` | Recommended | Higher GitHub API limits and full contribution calendar |
+| `GITHUB_TOKEN` | Recommended | Shared public request budget and GraphQL access when available |
 | `GITHUB_CLIENT_ID` / `GITHUB_CLIENT_SECRET` | Optional | Enables "Sign in with GitHub" |
 | `GITHUB_CALLBACK_URL` | Optional | GitHub OAuth redirect URL |
 | `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` | Optional | Enables "Sign in with Google" |
@@ -216,10 +217,10 @@ Never commit your `.env` file. See `.env.example` for the full list.
 
 ## Authentication
 
-- **Guest mode:** 3 searches per session, tracked in an encrypted cookie. No IP addresses are stored.
-- **GitHub OAuth:** read-only `read:user` scope. Never asks for repository write access or private code.
-- **Google OAuth:** standard OpenID Connect sign-in.
-- **Sessions:** stored in encrypted, HTTP-only cookies, so no database is needed.
+- **Guest mode:** three distinct profiles per session, tracked in an encrypted cookie. Separate IP-based service limits use in-memory counters.
+- **GitHub OAuth:** requests `read:user`. The sealed browser cookie retains the GitHub access token only with a verified grant. The server rechecks the account and grant for self-analysis.
+- **Google OAuth:** identity only. Each successful sign-in replaces the previous provider and redirects to `/dashboard`.
+- **Sessions:** encrypted, HTTP-only browser cookies last up to seven days. Sign-out clears the browser session and private views. A copied cookie can remain usable until expiry or key rotation. Revoke provider grants separately. Local history and downloaded files remain on the device.
 
 ---
 
@@ -233,7 +234,7 @@ npm run lint        # ESLint
 npm run format      # Prettier
 ```
 
-The project includes **410 automated tests across 19 test suites**, covering analytics, authentication, rate limiting, security, and the UI.
+Vitest covers analytics, authentication, rate limiting, security and components. Run `npx playwright test` against the production build for browser workflows. The audit reports record counts for each run.
 
 ---
 
@@ -267,10 +268,10 @@ A `render.yaml` file is also included for Render. See [`docs/deployment.md`](doc
 
 ## Known Limitations
 
-- **Limited history without sign-in:** GitHub's public events feed only covers about 90 days or 300 events, so older activity may not appear.
-- **Rate limits:** without a token, GitHub allows 60 requests per hour. A token or sign-in raises this to 5,000.
-- **Per-instance cache:** on Vercel, each serverless instance has its own cache.
-- **No private code access:** private contributions appear only as aggregate counts when signed in.
+- **Public event history:** GitHub limits public events to 30 days and 300 entries. Arsenic requests at most 200, so the feed may cover a shorter span.
+- **Rate limits:** unauthenticated GitHub REST requests generally allow 60 per hour per IP. Authenticated budgets depend on the credential and API. Signing in does not guarantee a complete calendar. Public requests share the configured server token, and authorized GitHub self-requests use the personal token.
+- **Per-instance cache:** on Vercel, each serverless instance has its own cache. A summary may fetch fresh inputs from GitHub.
+- **Private self-analysis:** only a verified GitHub session with read:user can request private aggregates for its own account. GitHub controls the visibility of public aggregate data. No repository write permissions are requested.
 
 ---
 

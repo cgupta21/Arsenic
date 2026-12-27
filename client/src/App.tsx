@@ -1,25 +1,41 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode, type RefObject } from 'react'
+import { lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type ReactNode, type RefObject } from 'react'
 import {
   Activity, AlertTriangle, ArrowUpRight, BarChart3, CalendarDays, CheckCircle2,
   CircleDot, Code2, FolderGit2, Github, Globe2, LogIn, LogOut, Menu,
   RefreshCw, Search, SearchX, ShieldCheck, Sparkles, Users, WifiOff, X,
 } from 'lucide-react'
-import { Area, AreaChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts'
 import type { Dashboard } from './types'
-import { buildInsights, compactNumber, formatDate, relativeDays } from './lib/analytics'
-import { consumeGuestSearch, generateSummary, getSessionUser, useDashboard } from './hooks/useDashboard'
-import { normalizeGithubInput } from './lib/normalizeGithubInput'
-import { ContributionHeatmap } from './components/ContributionHeatmap'
+import { buildInsights, compactNumber, contributionLabel, formatDate, relativeDays } from './lib/analytics'
+import { consumeGuestSearch, generateSummary, useDashboard, type SessionIdentity } from './hooks/useDashboard'
+import { useSession } from './hooks/useSession'
+import { normalizeGithubInput, profileSegment, recentHandles } from './lib/normalizeGithubInput'
+import { ChartData } from './components/ChartData'
+import { Modal } from './components/Modal'
+import { RouteBoundary } from './components/RouteBoundary'
+import { weeklyBins } from '../../shared/observations'
+import { ContributionHeatmap, dashboardDays } from './components/ContributionHeatmap'
 import { ExportButtons } from './components/ExportButtons'
 import { RepoCard } from './components/RepoCard'
 import { ScoreBreakdown } from './components/ScoreBreakdown'
 import { TimingPatterns } from './components/TimingPatterns'
-import { CompareView } from './components/CompareView'
 import { LandingPage } from './components/LandingPage'
 import { RegisterPage } from './components/RegisterPage'
 import { DeveloperIntelligenceOverview } from './components/DeveloperIntelligenceOverview'
 import { DeveloperSummaryCard } from './components/DeveloperSummaryCard'
-import { PrivacyPolicy, TermsOfService, CookiePolicy } from './components/legal'
+
+const WeeklyTrendChart = lazy(() => import('./components/WeeklyTrendChart'))
+const CompareView = lazy(() => import('./components/CompareView').then((m) => ({ default: m.CompareView })))
+const PrivacyPolicy = lazy(() => import('./components/legal/PrivacyPolicy').then((m) => ({ default: m.PrivacyPolicy })))
+const TermsOfService = lazy(() => import('./components/legal/TermsOfService').then((m) => ({ default: m.TermsOfService })))
+const CookiePolicy = lazy(() => import('./components/legal/CookiePolicy').then((m) => ({ default: m.CookiePolicy })))
+
+function RouteFallback() {
+  return (
+    <div className="loading" role="status">
+      <span className="pulseDot" /> Loading…
+    </div>
+  )
+}
 
 const fallbackUser = 'cgupta21'
 
@@ -49,13 +65,15 @@ function routeState() {
   if (path === '/register') {
     return { mode: 'register' as const, username: '', left: '', right: '' }
   }
-  if (path.startsWith('/compare')) {
+  if (path === '/compare') {
     const params = new URLSearchParams(window.location.search)
     return { mode: 'compare' as const, username: '', left: params.get('a') || 'octocat', right: params.get('b') || 'torvalds' }
   }
   const match = path.match(/^\/u\/([^/]+)$/)
-  if (match) {
-    return { mode: 'dashboard' as const, username: decodeURIComponent(match[1]), left: '', right: '' }
+  if (path === '/u' || path.startsWith('/u/')) {
+    const username = match && profileSegment(match[1])
+    if (!username) return { mode: 'invalid' as const, username: '', left: '', right: '' }
+    return { mode: 'dashboard' as const, username, left: '', right: '' }
   }
   if (path === '/dashboard') {
     return { mode: 'dashboard' as const, username: fallbackUser, left: '', right: '' }
@@ -64,8 +82,14 @@ function routeState() {
 }
 
 function pushRoute(next: string) {
-  window.history.pushState({}, '', next)
+  try {
+    window.history.pushState({}, '', next)
+  } catch {
+    window.dispatchEvent(new Event('arsenic-navigation-failed'))
+    return false
+  }
   window.dispatchEvent(new PopStateEvent('popstate'))
+  return true
 }
 
 function useRoute() {
@@ -83,12 +107,16 @@ function useRoute() {
 
 function useRecentSearches() {
   const [items, setItems] = useState<string[]>(() => {
-    try { return JSON.parse(localStorage.getItem('arsenic-recent-searches') || '[]') } catch { return [] }
+    try { return recentHandles(localStorage.getItem('arsenic-recent-searches')) } catch { return [] }
   })
   const add = (value: string) => {
     const next = [value.replace(/^@/, '').trim(), ...items.filter((item) => item.toLowerCase() !== value.toLowerCase())].slice(0, 8)
     setItems(next)
-    localStorage.setItem('arsenic-recent-searches', JSON.stringify(next))
+    try {
+      localStorage.setItem('arsenic-recent-searches', JSON.stringify(next))
+    } catch {
+      // History is optional when storage is denied or full.
+    }
   }
   return { items, add }
 }
@@ -98,30 +126,40 @@ export default function App() {
   const recent = useRecentSearches()
   const [query, setQuery] = useState(route.username || fallbackUser)
   const [menu, setMenu] = useState(false)
-  const [sessionUser, setSessionUser] = useState<{ login: string; name: string | null; avatar_url: string } | null>(null)
   const [validationError, setValidationError] = useState<string | null>(null)
   const [loginPrompt, setLoginPrompt] = useState(false)
   const [toast, setToast] = useState<{ message: string; type: 'success' | 'error' } | null>(null)
-  const [loggingOut, setLoggingOut] = useState(false)
-  const [submitting, setSubmitting] = useState(false)
+  const { session, loggingOut, signOut, logoutFailed } = useSession(setToast)
+  const sessionUser = session?.user ?? null
+  const identityKey = JSON.stringify([
+    session?.provider, sessionUser?.id, sessionUser?.login, session?.hasPrivateContributionsScope, session?.expiresAt
+  ])
+  const searchRequest = useRef<AbortController | null>(null)
   const [privacyOpen, setPrivacyOpen] = useState(false)
-  // Generation counter to prevent stale /api/me from restoring auth after logout
-  const meGenRef = useRef(0)
   const headerRef = useRef<HTMLElement>(null)
 
-  useEffect(() => { setQuery(route.username || query) }, [route.username])
+  const cancelSearch = () => {
+    searchRequest.current?.abort()
+    searchRequest.current = null
+    setValidationError(null)
+  }
 
-  const loadSessionUser = useCallback(async () => {
-    const gen = ++meGenRef.current
-    try {
-      const { user } = await getSessionUser()
-      if (gen === meGenRef.current) setSessionUser(user)
-    } catch {
-      if (gen === meGenRef.current) setSessionUser(null)
+  useLayoutEffect(() => {
+    setQuery(route.username || fallbackUser)
+    setValidationError(null)
+    const cancel = () => searchRequest.current?.abort()
+    const failed = () => setToast({ type: 'error', message: 'Navigation failed. Please try again.' })
+    window.addEventListener('popstate', cancel)
+    window.addEventListener('pagehide', cancel)
+    window.addEventListener('arsenic-navigation-failed', failed)
+    return () => {
+      cancel()
+      window.removeEventListener('popstate', cancel)
+      window.removeEventListener('pagehide', cancel)
+      window.removeEventListener('arsenic-navigation-failed', failed)
     }
-  }, [])
-
-  useEffect(() => { void loadSessionUser() }, [loadSessionUser])
+  }, [route, identityKey])
+  useEffect(() => { if (!session) setLoginPrompt(false) }, [session])
 
   useEffect(() => {
     const params = new URLSearchParams(window.location.search)
@@ -131,18 +169,22 @@ export default function App() {
         ? 'Google sign-in was canceled or access was denied.'
         : err.includes('not_configured')
           ? 'OAuth authentication is not configured on this server.'
-          : `Authentication could not be completed (${err}).`
+          : 'Authentication could not be completed.'
       setToast({ message, type: 'error' })
       params.delete('auth_error')
       const nextQuery = params.toString() ? `?${params.toString()}` : ''
-      window.history.replaceState({}, '', `${window.location.pathname}${nextQuery}`)
+      try {
+        window.history.replaceState({}, '', `${window.location.pathname}${nextQuery}`)
+      } catch {
+        // The sign-in message remains visible when history replacement is unavailable.
+      }
     }
   }, [])
   useEffect(() => {
     const title = route.mode === 'landing'
       ? 'Arsenic — GitHub Developer Intelligence'
       : route.mode === 'register'
-        ? 'Arsenic — Start Exploring GitHub Intelligence'
+        ? 'Arsenic — Sign in'
         : route.mode === 'compare'
           ? 'Arsenic — Compare Developers'
           : route.mode === 'privacy'
@@ -159,7 +201,7 @@ export default function App() {
     const desc = route.mode === 'landing'
       ? 'Analyze public GitHub developer profiles. Turn contribution activity and developer cadence into useful insights.'
       : route.mode === 'register'
-        ? 'Create your Arsenic account or continue with GitHub or Google for unlimited developer intelligence.'
+        ? 'Sign in with GitHub or Google to remove the guest search cap. API and service limits still apply.'
         : route.mode === 'compare'
           ? 'Compare GitHub developers head-to-head across streaks, collaboration and repository health.'
           : route.mode === 'privacy'
@@ -198,6 +240,7 @@ export default function App() {
       el.setAttribute('content', content)
     }
 
+    setMeta('name', 'description', desc)
     setMeta('property', 'og:title', title)
     setMeta('property', 'og:description', desc)
     setMeta('property', 'og:url', url)
@@ -215,74 +258,47 @@ export default function App() {
     canonical.setAttribute('href', url)
   }, [route])
 
-  const submit = async (event: FormEvent) => {
-    event.preventDefault();
-    if (submitting) return;
-    setSubmitting(true);
+  const search = async (name: string) => {
+    cancelSearch()
+    const { username, error } = normalizeGithubInput(name)
+    if (!username) {
+      setValidationError(error || 'Enter a GitHub username.')
+      return
+    }
+    const controller = new AbortController()
+    searchRequest.current = controller
     try {
-      // Normalize input (username or profile URL)
-      const { username, error } = normalizeGithubInput(query);
-      if (error) {
-        setValidationError(error);
-        return;
-      }
-      setValidationError(null);
-      if (!username) return;
-
       if (!sessionUser) {
-        try {
-          const usage = await consumeGuestSearch(username);
-          if (!usage.allowed) {
-            setLoginPrompt(true);
-            return;
-          }
-        } catch (caught) {
-          const message = caught instanceof Error ? caught.message.toLowerCase() : '';
-          if (message.includes('3 free searches') || message.includes('sign in with github')) {
-            setLoginPrompt(true);
-            return;
-          }
-          console.error('Search access check failed:', caught);
-          return;
+        const usage = await consumeGuestSearch(username, controller.signal)
+        if (controller.signal.aborted) return
+        if (!usage.allowed) {
+          setLoginPrompt(true)
+          return
         }
       }
-
-      recent.add(username);
-      pushRoute(`/u/${encodeURIComponent(username)}`);
+      if (controller.signal.aborted) return
+      if (!pushRoute(`/u/${encodeURIComponent(username)}`)) {
+        setValidationError('Could not open this profile. Please try again.')
+        return
+      }
+      recent.add(username)
+      window.scrollTo({ top: 0, behavior: 'smooth' })
+    } catch (caught) {
+      if (controller.signal.aborted) return
+      const failure = caught as { status?: number; authError?: boolean; message?: string }
+      if ((failure.status === 401 && failure.authError) || failure.message?.includes('3 free searches')) {
+        setLoginPrompt(true)
+      } else {
+        setValidationError('Could not check search availability. Please try again.')
+      }
     } finally {
-      setSubmitting(false);
+      if (searchRequest.current === controller) searchRequest.current = null
     }
   }
 
-  const signOut = async () => {
-    if (loggingOut) return
-    setLoggingOut(true)
-    try {
-      const response = await fetch('/auth/logout', { method: 'POST', credentials: 'include' })
-      if (!response.ok) {
-        const text = await response.text().catch(() => '')
-        throw new Error(`Server returned ${response.status} ${response.statusText} during logout. Body: ${text.slice(0, 100)}`)
-      }
-      // Cancel any in-flight /api/me that could race and restore auth state
-      meGenRef.current += 1
-      setSessionUser(null)
-      // Re-verify server confirms logged out
-      const gen = ++meGenRef.current
-      try {
-        const { user } = await getSessionUser()
-        // Only apply if no newer call has started (e.g. a re-login)
-        if (gen === meGenRef.current && user !== null) {
-          console.warn('Logout verification: /api/me still returned a user — forcing null.')
-          setSessionUser(null)
-        }
-      } catch { /* verification fetch failed; session was still cleared */ }
-      setToast({ message: 'Signed out successfully.', type: 'success' })
-    } catch (error) {
-      console.error('Sign-out failed:', error)
-      setToast({ message: 'Could not sign out. Please try again.', type: 'error' })
-    } finally {
-      setLoggingOut(false)
-    }
+  const submit = (event: FormEvent) => {
+    event.preventDefault()
+    void search(query)
   }
 
   const navigateTo = (sectionOrRoute: 'overview' | 'activity' | 'repositories' | 'insights' | 'compare') => {
@@ -363,158 +379,36 @@ export default function App() {
       <a href="#main-content" className="skipToContent">
         Skip to main content
       </a>
-      <header className="topbar" ref={headerRef}>
-        <button
-          type="button"
-          className="brand brandButton"
-          onClick={() => {
-            if (route.mode === 'landing') {
-              window.scrollTo({ top: 0, behavior: 'smooth' })
-            } else {
-              pushRoute('/')
-              window.scrollTo({ top: 0, behavior: 'smooth' })
-            }
-            setMenu(false)
-          }}
-          aria-label="Go to Arsenic home"
-        >
-          <img className="brandLogo" src="/assets/arsenic-logo.svg" alt="Arsenic" />
-        </button>
+      {route.mode === 'register' ? null : route.mode === 'landing' ? (
+        <header className="cmTopbarWrap" ref={headerRef}>
+          <div className="cmTopbarPill">
+            <button
+              type="button"
+              className="brand brandButton"
+              onClick={() => {
+                window.scrollTo({ top: 0, behavior: 'smooth' })
+                setMenu(false)
+              }}
+              aria-label="Go to Arsenic home"
+            >
+              <img className="brandLogo" src="/assets/arsenic-logo.svg" alt="Arsenic" />
+            </button>
 
-        <nav
-          id="primary-navigation"
-          className={menu ? 'nav open' : 'nav'}
-          aria-label="Primary navigation"
-        >
-          {route.mode === 'landing' ? (
-            <>
-              <a
-                href="/register"
-                className="mobileOnly mobileNavGetStarted"
-                onClick={(e) => {
-                  e.preventDefault()
-                  setMenu(false)
-                  pushRoute('/register')
-                }}
-              >
-                Get Started
-              </a>
-              <a
-                href="#features"
-                onClick={(e) => {
-                  e.preventDefault()
-                  setMenu(false)
-                  document.getElementById('features')?.scrollIntoView({ behavior: 'smooth' })
-                }}
-              >
-                Features
-              </a>
-              <a
-                href="#how-it-works"
-                onClick={(e) => {
-                  e.preventDefault()
-                  setMenu(false)
-                  document.getElementById('how-it-works')?.scrollIntoView({ behavior: 'smooth' })
-                }}
-              >
-                How It Works
-              </a>
-              <a
-                href="/compare"
-                onClick={(e) => {
-                  e.preventDefault()
-                  navigateTo('compare')
-                }}
-              >
-                Compare
-              </a>
+            <nav
+              id="primary-navigation"
+              className={menu ? 'cmNav open' : 'cmNav'}
+              aria-label="Primary navigation"
+            >
               <a
                 href={`/u/${encodeURIComponent(fallbackUser)}`}
                 onClick={(e) => {
                   e.preventDefault()
                   setMenu(false)
                   pushRoute(`/u/${encodeURIComponent(fallbackUser)}`)
+                  window.scrollTo({ top: 0, behavior: 'smooth' })
                 }}
               >
-                Explore Showcase
-              </a>
-            </>
-          ) : route.mode === 'register' ? (
-            <>
-              <a
-                href="/"
-                onClick={(e) => {
-                  e.preventDefault()
-                  setMenu(false)
-                  pushRoute('/')
-                }}
-              >
-                Home
-              </a>
-              <a
-                href="/#features"
-                onClick={(e) => {
-                  e.preventDefault()
-                  setMenu(false)
-                  pushRoute('/')
-                  setTimeout(() => {
-                    document.getElementById('features')?.scrollIntoView({ behavior: 'smooth' })
-                  }, 100)
-                }}
-              >
-                Features
-              </a>
-              <a
-                href="/#how-it-works"
-                onClick={(e) => {
-                  e.preventDefault()
-                  setMenu(false)
-                  pushRoute('/')
-                  setTimeout(() => {
-                    document.getElementById('how-it-works')?.scrollIntoView({ behavior: 'smooth' })
-                  }, 100)
-                }}
-              >
-                How It Works
-              </a>
-            </>
-          ) : (
-            <>
-              <a
-                href={`/u/${encodeURIComponent(route.username || fallbackUser)}#overview`}
-                onClick={(e) => {
-                  e.preventDefault()
-                  navigateTo('overview')
-                }}
-              >
-                Overview
-              </a>
-              <a
-                href="#activity"
-                onClick={(e) => {
-                  e.preventDefault()
-                  navigateTo('activity')
-                }}
-              >
-                Activity
-              </a>
-              <a
-                href="#repositories"
-                onClick={(e) => {
-                  e.preventDefault()
-                  navigateTo('repositories')
-                }}
-              >
-                Repositories
-              </a>
-              <a
-                href="#insights"
-                onClick={(e) => {
-                  e.preventDefault()
-                  navigateTo('insights')
-                }}
-              >
-                Insights
+                Explore
               </a>
               <a
                 href="/compare"
@@ -525,76 +419,138 @@ export default function App() {
               >
                 Compare
               </a>
-            </>
-          )}
-        </nav>
+            </nav>
 
-        <div className="actions">
+            <div className="cmTopbarActions">
+              {sessionUser ? (
+                <button
+                  type="button"
+                  className="accountBtn"
+                  onClick={signOut}
+                  disabled={loggingOut}
+                  title={loggingOut ? 'Signing out…' : `Sign out ${sessionUser.name || sessionUser.login}`}
+                >
+                  <img src={sessionUser.avatar_url || '/assets/arsenic-mark.svg'} alt="" />
+                  <span className="accountName">{sessionUser.name ? sessionUser.name.split(' ')[0] : sessionUser.login}</span>
+                  <LogOut size={16} />
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="cmSignInBtn"
+                  onClick={() => {
+                    setMenu(false)
+                    pushRoute('/register')
+                    window.scrollTo({ top: 0, behavior: 'smooth' })
+                  }}
+                  id="topbar-sign-in-btn"
+                >
+                  Sign in
+                </button>
+              )}
+              <button
+                type="button"
+                className="iconBtn mobileOnly"
+                onClick={() => setMenu((value) => !value)}
+                aria-label={menu ? 'Close navigation' : 'Open navigation'}
+                aria-expanded={menu}
+                aria-controls="primary-navigation"
+              >
+                {menu ? <X size={20} /> : <Menu size={20} />}
+              </button>
+            </div>
+          </div>
+        </header>
+      ) : (
+        <header className="topbar" ref={headerRef}>
           <button
             type="button"
-            className="privacyBtn"
-            onClick={() => setPrivacyOpen(true)}
-            title="Privacy"
-            aria-label="Privacy"
+            className="brand brandButton"
+            onClick={() => {
+              pushRoute('/')
+              window.scrollTo({ top: 0, behavior: 'smooth' })
+              setMenu(false)
+            }}
+            aria-label="Go to Arsenic home"
           >
-            <ShieldCheck size={20} />
-            <span className="privacyBtnText">Privacy</span>
+            <img className="brandLogo" src="/assets/arsenic-logo.svg" alt="Arsenic" />
           </button>
-          {sessionUser ? (
+
+          <nav
+            id="primary-navigation"
+            className={menu ? 'nav open' : 'nav'}
+            aria-label="Primary navigation"
+          >
+            <a
+              href={`/u/${encodeURIComponent(route.username || fallbackUser)}#overview`}
+              onClick={(e) => {
+                e.preventDefault()
+                navigateTo('overview')
+              }}
+            >
+              Overview
+            </a>
+            <a
+              href="#activity"
+              onClick={(e) => {
+                e.preventDefault()
+                navigateTo('activity')
+              }}
+            >
+              Activity
+            </a>
+            <a
+              href="#repositories"
+              onClick={(e) => {
+                e.preventDefault()
+                navigateTo('repositories')
+              }}
+            >
+              Repositories
+            </a>
+            <a
+              href="#insights"
+              onClick={(e) => {
+                e.preventDefault()
+                navigateTo('insights')
+              }}
+            >
+              Insights
+            </a>
+            <a
+              href="/compare"
+              onClick={(e) => {
+                e.preventDefault()
+                navigateTo('compare')
+              }}
+            >
+              Compare
+            </a>
+          </nav>
+
+          <div className="actions">
             <button
               type="button"
-              className="accountBtn"
-              onClick={signOut}
-              disabled={loggingOut}
-              title={loggingOut ? 'Signing out…' : `Sign out ${sessionUser.name || sessionUser.login}`}
+              className="privacyBtn"
+              onClick={event => { event.currentTarget.focus(); setPrivacyOpen(true) }}
+              title="Privacy"
+              aria-label="Privacy"
             >
-              <img src={sessionUser.avatar_url || '/assets/arsenic-mark.svg'} alt="" />
-              <span className="accountName">{sessionUser.name ? sessionUser.name.split(' ')[0] : sessionUser.login}</span>
-              <LogOut size={16} />
+              <ShieldCheck size={18} />
+              <span className="privacyBtnText">Privacy</span>
             </button>
-          ) : (
-            route.mode === 'landing' ? (
-              <div className="authBtnGroup landingHeaderCta">
-                <button
-                  type="button"
-                  className="navGetStartedBtn"
-                  onClick={() => pushRoute('/register')}
-                  id="topbar-get-started-btn"
-                >
-                  Get Started
-                </button>
-              </div>
-            ) : route.mode === 'register' ? (
-              <div className="authBtnGroup">
-                <button
-                  type="button"
-                  className="outlineBtn authBtn"
-                  onClick={() => pushRoute(`/u/${encodeURIComponent(fallbackUser)}`)}
-                  title="Try Free without login"
-                  aria-label="Try Free without login"
-                >
-                  <Sparkles size={14} />
-                  <span className="authBtnText">Try Free</span>
-                </button>
-                <a
-                  className="outlineBtn authBtn"
-                  href="/auth/github"
-                  title="Sign in with GitHub"
-                  aria-label="Sign in with GitHub"
-                >
-                  <Github size={16} />
-                  <span className="authBtnText">GitHub</span>
-                </a>
-                <a
-                  className="outlineBtn authBtn googleAuthBtn"
-                  href="/auth/google"
-                  title="Google Sign in"
-                  aria-label="Google Sign in"
-                >
-                  <GoogleIcon />
-                  <span className="authBtnText">Google</span>
-                </a>
-              </div>
+            {sessionUser ? (
+              <button
+                type="button"
+                className="accountBtn"
+                onClick={signOut}
+                disabled={loggingOut}
+                title={loggingOut ? 'Signing out…' : `Sign out ${sessionUser.name || sessionUser.login}`}
+              >
+                <img src={sessionUser.avatar_url || '/assets/arsenic-mark.svg'} alt="" />
+                <span className="accountName">{sessionUser.name ? sessionUser.name.split(' ')[0] : sessionUser.login}</span>
+                <LogOut size={16} />
+              </button>
             ) : (
               <div className="authBtnGroup">
                 <a
@@ -616,163 +572,156 @@ export default function App() {
                   <span className="authBtnText">Google</span>
                 </a>
               </div>
-            )
-          )}
-          <button
-            type="button"
-            className="iconBtn mobileOnly"
-            onClick={() => setMenu((value) => !value)}
-            aria-label={menu ? 'Close navigation' : 'Open navigation'}
-            aria-expanded={menu}
-            aria-controls="primary-navigation"
-          >
-            {menu ? <X size={20} /> : <Menu size={20} />}
-          </button>
-        </div>
-      </header>
-      {menu && <div className="navBackdrop mobileOnly" onClick={() => setMenu(false)} aria-hidden="true" />}
-
-      {route.mode === 'landing' ? (
-        <main id="main-content">
-          <LandingPage
-            onGetStarted={() => {
-              pushRoute('/register')
-              window.scrollTo({ top: 0, behavior: 'smooth' })
-            }}
-            onTryFree={() => {
-              pushRoute(`/u/${encodeURIComponent(fallbackUser)}`)
-              window.scrollTo({ top: 0, behavior: 'smooth' })
-            }}
-            onSearch={async (name) => {
-              if (!sessionUser) {
-                try {
-                  const usage = await consumeGuestSearch(name)
-                  if (!usage.allowed) {
-                    setLoginPrompt(true)
-                    return
-                  }
-                } catch (caught) {
-                  const message = caught instanceof Error ? caught.message.toLowerCase() : ''
-                  if (message.includes('3 free searches') || message.includes('sign in with github')) {
-                    setLoginPrompt(true)
-                    return
-                  }
-                  console.error('Search access check failed:', caught)
-                  return
-                }
-              }
-              setQuery(name)
-              recent.add(name)
-              pushRoute(`/u/${encodeURIComponent(name)}`)
-              window.scrollTo({ top: 0, behavior: 'smooth' })
-            }}
-            onOpenSignIn={() => {
-              window.location.href = '/auth/github'
-            }}
-            sessionUser={sessionUser}
-          />
-        </main>
-      ) : route.mode === 'register' ? (
-        <main id="main-content">
-          <RegisterPage
-            onBackToHome={() => {
-              pushRoute('/')
-              window.scrollTo({ top: 0, behavior: 'smooth' })
-            }}
-            onTryFree={() => {
-              pushRoute(`/u/${encodeURIComponent(fallbackUser)}`)
-              window.scrollTo({ top: 0, behavior: 'smooth' })
-            }}
-            onOpenPrivacy={() => setPrivacyOpen(true)}
-            onExistingSignIn={() => {
-              window.location.href = '/auth/github'
-            }}
-            sessionUser={sessionUser}
-          />
-        </main>
-      ) : route.mode === 'compare' ? (
-        <main id="main-content"><CompareView initialLeft={route.left} initialRight={route.right} /></main>
-      ) : route.mode === 'privacy' ? (
-        <main id="main-content">
-          <PrivacyPolicy
-            onBackToHome={() => {
-              pushRoute('/')
-              window.scrollTo({ top: 0, behavior: 'smooth' })
-            }}
-            onNavigateTo={(nextRoute) => {
-              pushRoute(nextRoute)
-              window.scrollTo({ top: 0, behavior: 'smooth' })
-            }}
-          />
-        </main>
-      ) : route.mode === 'terms' ? (
-        <main id="main-content">
-          <TermsOfService
-            onBackToHome={() => {
-              pushRoute('/')
-              window.scrollTo({ top: 0, behavior: 'smooth' })
-            }}
-            onNavigateTo={(nextRoute) => {
-              pushRoute(nextRoute)
-              window.scrollTo({ top: 0, behavior: 'smooth' })
-            }}
-          />
-        </main>
-      ) : route.mode === 'cookies' ? (
-        <main id="main-content">
-          <CookiePolicy
-            onBackToHome={() => {
-              pushRoute('/')
-              window.scrollTo({ top: 0, behavior: 'smooth' })
-            }}
-            onNavigateTo={(nextRoute) => {
-              pushRoute(nextRoute)
-              window.scrollTo({ top: 0, behavior: 'smooth' })
-            }}
-          />
-        </main>
-      ) : (
-        <DashboardView
-          username={route.username}
-          query={query}
-          setQuery={setQuery}
-          onSubmit={submit}
-          recentSearches={recent.items}
-          onRecentSearch={async (name) => {
-            if (!sessionUser) {
-              try {
-                const usage = await consumeGuestSearch(name)
-                if (!usage.allowed) {
-                  setLoginPrompt(true)
-                  return
-                }
-              } catch (caught) {
-                const message = caught instanceof Error ? caught.message.toLowerCase() : ''
-                if (message.includes('3 free searches') || message.includes('sign in with github')) {
-                  setLoginPrompt(true)
-                  return
-                }
-                console.error('Search access check failed:', caught)
-                return
-              }
-            }
-            setQuery(name)
-            recent.add(name)
-            pushRoute(`/u/${encodeURIComponent(name)}`)
-          }}
-          sessionUser={sessionUser}
-          validationError={validationError}
-          setLoginPrompt={setLoginPrompt}
-        />
+            )}
+            <button
+              type="button"
+              className="iconBtn mobileOnly"
+              onClick={() => setMenu((value) => !value)}
+              aria-label={menu ? 'Close navigation' : 'Open navigation'}
+              aria-expanded={menu}
+              aria-controls="primary-navigation"
+            >
+              {menu ? <X size={20} /> : <Menu size={20} />}
+            </button>
+          </div>
+        </header>
+      )}
+      {menu && route.mode !== 'register' && (
+        <div className="navBackdrop mobileOnly" onClick={() => setMenu(false)} aria-hidden="true" />
       )}
 
+      <RouteBoundary key={route.mode}>
+        {logoutFailed ? (
+          <main id="main-content">
+            <div className="stateCard" role="alert">
+              <p>Could not confirm sign-out.</p>
+              <button className="primaryBtn" onClick={signOut}>Retry sign-out</button>
+            </div>
+          </main>
+        ) : route.mode === 'invalid' ? (
+          <main id="main-content">
+            <div className="stateCard" role="alert">
+              <h1 className="stateTitle">Invalid GitHub profile URL</h1>
+              <p>Enter a GitHub username or profile URL on the search page.</p>
+              <button className="primaryBtn" onClick={() => pushRoute('/')}>Return to search</button>
+            </div>
+          </main>
+        ) : route.mode === 'landing' ? (
+          <main id="main-content">
+            <LandingPage
+              onSearch={search}
+              onSearchEdit={cancelSearch}
+              searchError={validationError}
+              onCompare={() => {
+                pushRoute('/compare')
+                window.scrollTo({ top: 0, behavior: 'smooth' })
+              }}
+              onExplore={() => {
+                pushRoute(`/u/${encodeURIComponent(fallbackUser)}`)
+                window.scrollTo({ top: 0, behavior: 'smooth' })
+              }}
+              onOpenPrivacy={() => setPrivacyOpen(true)}
+            />
+          </main>
+        ) : route.mode === 'register' ? (
+          <main id="main-content">
+            <RegisterPage
+              onBackToHome={() => {
+                pushRoute('/')
+                window.scrollTo({ top: 0, behavior: 'smooth' })
+              }}
+              onTryFree={() => {
+                pushRoute(`/u/${encodeURIComponent(fallbackUser)}`)
+                window.scrollTo({ top: 0, behavior: 'smooth' })
+              }}
+              onOpenPrivacy={() => {
+                pushRoute('/privacy')
+                window.scrollTo({ top: 0, behavior: 'smooth' })
+              }}
+              onOpenTerms={() => {
+                pushRoute('/terms')
+                window.scrollTo({ top: 0, behavior: 'smooth' })
+              }}
+              sessionUser={sessionUser}
+            />
+          </main>
+        ) : route.mode === 'compare' ? (
+          <main id="main-content">
+            <Suspense fallback={<RouteFallback />}>
+              {session ? <CompareView key={identityKey} session={session} initialLeft={route.left} initialRight={route.right} /> : <RouteFallback />}
+            </Suspense>
+          </main>
+        ) : route.mode === 'privacy' ? (
+          <main id="main-content">
+            <Suspense fallback={<RouteFallback />}>
+              <PrivacyPolicy
+                onBackToHome={() => {
+                  pushRoute('/')
+                  window.scrollTo({ top: 0, behavior: 'smooth' })
+                }}
+                onNavigateTo={(nextRoute) => {
+                  pushRoute(nextRoute)
+                  window.scrollTo({ top: 0, behavior: 'smooth' })
+                }}
+              />
+            </Suspense>
+          </main>
+        ) : route.mode === 'terms' ? (
+          <main id="main-content">
+            <Suspense fallback={<RouteFallback />}>
+              <TermsOfService
+                onBackToHome={() => {
+                  pushRoute('/')
+                  window.scrollTo({ top: 0, behavior: 'smooth' })
+                }}
+                onNavigateTo={(nextRoute) => {
+                  pushRoute(nextRoute)
+                  window.scrollTo({ top: 0, behavior: 'smooth' })
+                }}
+              />
+            </Suspense>
+          </main>
+        ) : route.mode === 'cookies' ? (
+          <main id="main-content">
+            <Suspense fallback={<RouteFallback />}>
+              <CookiePolicy
+                onBackToHome={() => {
+                  pushRoute('/')
+                  window.scrollTo({ top: 0, behavior: 'smooth' })
+                }}
+                onNavigateTo={(nextRoute) => {
+                  pushRoute(nextRoute)
+                  window.scrollTo({ top: 0, behavior: 'smooth' })
+                }}
+              />
+            </Suspense>
+          </main>
+        ) : (
+          session ? <DashboardView
+            key={JSON.stringify([identityKey, route.username])}
+            session={session}
+            username={route.username}
+            query={query}
+            setQuery={value => { cancelSearch(); setQuery(value) }}
+            cancelSearch={cancelSearch}
+            onSubmit={submit}
+            recentSearches={recent.items}
+            onRecentSearch={search}
+            sessionUser={sessionUser}
+            validationError={validationError}
+            setLoginPrompt={setLoginPrompt}
+          /> : <main id="main-content" className="dashboardPending"><RouteFallback /></main>
+        )}
+
+      </RouteBoundary>
+
       {loginPrompt && (
-        <div className="loginPromptOverlay" role="dialog" aria-modal="true" aria-labelledby="loginPromptTitle" onMouseDown={(event) => { if (event.target === event.currentTarget) setLoginPrompt(false) }}>
+        <Modal className="loginPromptOverlay" titleId="loginPromptTitle" onClose={() => setLoginPrompt(false)}>
           <div className="loginPrompt">
             <button className="loginPromptClose" onClick={() => setLoginPrompt(false)} aria-label="Close"><X size={17} /></button>
             <div className="loginPromptIcon"><Github size={22} /></div>
             <h2 id="loginPromptTitle">You’ve used your 3 free searches.</h2>
-            <p>Sign in to continue analyzing developer profiles without losing your place.</p>
+            <p>Either sign-in removes the guest search cap. API, service and summary limits still apply.</p>
             <div className="loginPromptButtons">
               <a className="primaryBtn loginPromptButton" href="/auth/github"><Github size={16} /> Sign in with GitHub</a>
               <a className="outlineBtn loginPromptButton googleAuthBtn" href="/auth/google"><GoogleIcon /> Sign in with Google</a>
@@ -790,27 +739,38 @@ export default function App() {
               </button>
               <button className="ghostBtn loginPromptLater" onClick={() => setLoginPrompt(false)}>Maybe later</button>
             </div>
-            <button type="button" className="privacyLinkBtn" onClick={() => setPrivacyOpen(true)}>
+            <button type="button" className="privacyLinkBtn" onClick={event => { event.currentTarget.focus(); setPrivacyOpen(true) }}>
               <ShieldCheck size={13} /> View OAuth scopes & privacy details
             </button>
           </div>
-        </div>
+        </Modal>
       )}
 
-
       {toast && <Toast message={toast.message} type={toast.type} onClose={() => setToast(null)} />}
-      <PrivacyModal open={privacyOpen} onClose={() => setPrivacyOpen(false)} />
+      {privacyOpen && (
+        <PrivacyModal
+          onClose={() => setPrivacyOpen(false)}
+          onViewPolicy={() => {
+            setPrivacyOpen(false)
+            setLoginPrompt(false)
+            pushRoute('/privacy')
+            window.scrollTo({ top: 0, behavior: 'smooth' })
+          }}
+        />
+      )}
       <Footer onOpenPrivacy={() => setPrivacyOpen(true)} />
     </div>
   )
 }
 
 function DashboardView({
-  username, query, setQuery, onSubmit, recentSearches, onRecentSearch, sessionUser, validationError, setLoginPrompt,
+  username, query, setQuery, cancelSearch, onSubmit, recentSearches, onRecentSearch, sessionUser, validationError, setLoginPrompt, session,
 }: {
   username: string
+  session: SessionIdentity
   query: string
   setQuery: (value: string) => void
+  cancelSearch: () => void
   onSubmit: (event: FormEvent) => void
   recentSearches: string[]
   onRecentSearch: (name: string) => void
@@ -818,15 +778,15 @@ function DashboardView({
   validationError: string | null
   setLoginPrompt: (value: boolean) => void
 }) {
-  const { data, loading, error, load } = useDashboard(username);
+  const { data, loading, error, load } = useDashboard(username, session);
   // If the API indicates an auth error, prompt the user to sign in again
   useEffect(() => {
-    if (error?.authError) {
+    if (error?.authError && !error.sessionExpired) {
       setLoginPrompt(true);
     }
   }, [error, setLoginPrompt]);
   const [sort, setSort] = useState<'updated' | 'stars' | 'language'>('updated')
-  const [status, setStatus] = useState<'all' | 'active' | 'watch' | 'stale' | 'archived'>('all')
+  const [status, setStatus] = useState<'all' | 'active' | 'watch' | 'stale' | 'archived' | 'unknown'>('all')
   const [language, setLanguage] = useState('all')
   const [summary, setSummary] = useState('')
   const [summaryLoading, setSummaryLoading] = useState(false)
@@ -834,12 +794,8 @@ function DashboardView({
   const summaryLoadingRef = useRef(false)
   const shareRef = useRef<HTMLDivElement>(null)
 
-  useEffect(() => {
-    setSummary('')
-    setSummaryLoading(false)
-    setSummaryError(null)
-    summaryLoadingRef.current = false
-  }, [username])
+  const summaryRequest = useRef<AbortController | null>(null)
+  useLayoutEffect(() => () => summaryRequest.current?.abort(), [])
 
   const repos = useMemo(() => {
     if (!data) return []
@@ -858,39 +814,51 @@ function DashboardView({
   const insights = useMemo(() => data ? buildInsights(data) : [], [data])
   const weeklyActivity = useMemo(() => {
     if (!data) return []
-    const days = [...data.contributions.days].sort((a, b) => a.date.localeCompare(b.date)).slice(-56)
-    return Array.from({ length: 8 }, (_, index) => {
-      const chunk = days.slice(index * 7, index * 7 + 7)
-      return { week: chunk[0]?.date ? new Date(chunk[0].date).toLocaleDateString(undefined, { month: 'short', day: 'numeric' }) : '—', activity: chunk.reduce((sum, day) => sum + day.contributionCount, 0) }
-    })
+    return weeklyBins(dashboardDays(data).slice(-56))
   }, [data])
 
   const aiSummary = async () => {
     if (!data?.user?.login || summaryLoadingRef.current) return
+    const controller = new AbortController()
+    summaryRequest.current = controller
     summaryLoadingRef.current = true
     setSummaryLoading(true)
     setSummaryError(null)
     try {
-      const res = await generateSummary(data.user.login)
+      const res = await generateSummary(data.user.login, controller.signal)
+      if (controller.signal.aborted) return
+      if (res.privateSubjectId !== undefined && (
+        !data.privateContributions || session.provider !== 'github' || !session.hasPrivateContributionsScope ||
+        res.privateSubjectId !== session.user?.id
+      )) throw new Error('Private summary unavailable. Please sign in again.')
       setSummary(res.summary)
       setSummaryError(null)
     } catch (caught) {
+      if (controller.signal.aborted) return
       setSummaryError(caught instanceof Error ? caught.message : 'Developer summary unavailable.')
     } finally {
-      summaryLoadingRef.current = false
-      setSummaryLoading(false)
+      if (summaryRequest.current === controller && !controller.signal.aborted) {
+        summaryLoadingRef.current = false
+        setSummaryLoading(false)
+      }
     }
   }
 
   const handleDashboardSubmit = async (event: FormEvent) => {
     event.preventDefault();
+    cancelSearch()
     const { username: normalized, error: valError } = normalizeGithubInput(query);
     if (valError || !normalized) {
       onSubmit(event);
       return;
     }
     if (normalized.toLowerCase() === username.toLowerCase()) {
-      void load(normalized);
+      summaryRequest.current?.abort()
+      setSummary('')
+      setSummaryLoading(false)
+      setSummaryError(null)
+      summaryLoadingRef.current = false
+      void load(normalized)
       return;
     }
     onSubmit(event);
@@ -926,7 +894,7 @@ function DashboardView({
                 <div className="stateCardIcon terracotta">
                   <SearchX size={26} />
                 </div>
-                <h3>Developer "@{username}" not found</h3>
+                <h2>Developer "@{username}" not found</h2>
                 <p>We couldn't find a GitHub profile matching <code>@{username}</code>. Please check the spelling or paste a valid GitHub profile URL.</p>
                 <div className="stateCardActions">
                   <button type="button" className="primaryBtn" onClick={() => load(username)}>
@@ -949,14 +917,14 @@ function DashboardView({
                 <div className="stateCardIcon terracotta">
                   <AlertTriangle size={26} />
                 </div>
-                <h3>GitHub API rate limit reached</h3>
+                <h2>GitHub API rate limit reached</h2>
                 <p>
                   {error.reset
                     ? `GitHub API request limit reached. Rate limit window resets at ${new Date(Number(error.reset) * 1000).toLocaleTimeString()}.`
                     : error.message}
                 </p>
                 <p className="stateCardSubtext">
-                  Unauthenticated requests are limited to 60 requests/hour by GitHub. Signing in with GitHub provides an authenticated rate limit of 5,000 requests/hour (note that signing in does not bypass active secondary abuse limits).
+                  Public profiles share the server’s GitHub budget or use unauthenticated REST. Only verified GitHub self-analysis with read:user can use your own GitHub token. Google sign-in uses the public path. Retry when the limit resets.
                 </p>
                 <div className="stateCardActions">
                 {!sessionUser && (
@@ -979,7 +947,7 @@ function DashboardView({
                 <div className="stateCardIcon terracotta">
                   <AlertTriangle size={26} />
                 </div>
-                <h3>Request timed out</h3>
+                <h2>Request timed out</h2>
                 <p>GitHub took too long to return signals for <code>@{username}</code>. This can happen during peak API load or when querying accounts with large histories.</p>
                 <div className="stateCardActions">
                   <button type="button" className="primaryBtn" onClick={() => load(username)}>
@@ -1002,7 +970,7 @@ function DashboardView({
                 <div className="stateCardIcon sage">
                   <WifiOff size={26} />
                 </div>
-                <h3>GitHub service temporarily unavailable</h3>
+                <h2>GitHub service temporarily unavailable</h2>
                 <p>Arsenic could not connect to GitHub's servers right now. GitHub's API may be experiencing disruptions or your network connection might be interrupted.</p>
                 <div className="stateCardActions">
                   <button type="button" className="primaryBtn" onClick={() => load(username)}>
@@ -1015,7 +983,7 @@ function DashboardView({
                 <div className="stateCardIcon terracotta">
                   <CircleDot size={26} />
                 </div>
-                <h3>Unable to load developer data</h3>
+                <h2>Unable to load developer data</h2>
                 <p>{error.message}</p>
                 <div className="stateCardActions">
                   <button type="button" className="primaryBtn" onClick={() => load(username)}>
@@ -1026,35 +994,39 @@ function DashboardView({
             )}
           </div>
         )}
-        {loading && !data ? <div className="loading"><span className="pulseDot" /> Reading GitHub signals for @{username}…</div> : data ? <DashboardContent data={data} repos={repos} sort={sort} setSort={setSort} status={status} setStatus={setStatus} language={language} setLanguage={setLanguage} weeklyActivity={weeklyActivity} insights={insights} shareRef={shareRef} summary={summary} summaryLoading={summaryLoading} summaryError={summaryError} aiSummary={aiSummary} sessionUser={sessionUser} /> : null}
+        {loading && !data ? <div className="loading dashboardPending" role="status"><span className="pulseDot" /> Reading GitHub signals for @{username}…</div> : data ? <DashboardContent data={data} repos={repos} sort={sort} setSort={setSort} status={status} setStatus={setStatus} language={language} setLanguage={setLanguage} weeklyActivity={weeklyActivity} insights={insights} shareRef={shareRef} summary={summary} summaryLoading={summaryLoading} summaryError={summaryError} aiSummary={aiSummary} sessionUser={sessionUser} provider={session.provider} /> : null}
       </main>
     </>
   )
 }
 
 function DashboardContent({
-  data, repos, sort, setSort, status, setStatus, language, setLanguage, weeklyActivity, insights, shareRef, summary, summaryLoading, summaryError, aiSummary, sessionUser,
+  data, repos, sort, setSort, status, setStatus, language, setLanguage, weeklyActivity, insights, shareRef, summary, summaryLoading, summaryError, aiSummary, sessionUser, provider,
 }: {
   data: Dashboard
   repos: Dashboard['repos']
   sort: 'updated' | 'stars' | 'language'
   setSort: (value: 'updated' | 'stars' | 'language') => void
-  status: 'all' | 'active' | 'watch' | 'stale' | 'archived'
-  setStatus: (value: 'all' | 'active' | 'watch' | 'stale' | 'archived') => void
+  status: 'all' | 'active' | 'watch' | 'stale' | 'archived' | 'unknown'
+  setStatus: (value: 'all' | 'active' | 'watch' | 'stale' | 'archived' | 'unknown') => void
   language: string
   setLanguage: (value: string) => void
-  weeklyActivity: { week: string; activity: number }[]
+  weeklyActivity: ReturnType<typeof weeklyBins>
   insights: string[]
   shareRef: RefObject<HTMLDivElement>
   summary: string
   summaryLoading: boolean
   summaryError: string | null
   aiSummary: () => void
+  provider: SessionIdentity['provider']
   sessionUser: { login: string } | null
 }) {
   const user = data.user
   const languages = data.languages
-  const privateForSelf = Boolean(sessionUser && sessionUser.login.toLowerCase() === user.login.toLowerCase())
+  const coverage = data.intelligence?.adoption.repositoryCoverage
+  const languageCoverage = data.languageCoverage
+  const byRepository = languageCoverage ? languageCoverage.unit === 'repositories' : data.estimated
+  const privateForSelf = Boolean(provider === 'github' && sessionUser && sessionUser.login.toLowerCase() === user.login.toLowerCase())
 
   const dimensionsCard = (
     <Card className="cardDimensions" title="Intelligence dimensions" icon={<Sparkles />} action={data.intelligence ? `${data.intelligence.activity.observationWindowDays}-day observation window` : 'Multidimensional telemetry'}>
@@ -1063,35 +1035,31 @@ function DashboardContent({
   )
 
   const contributionCard = (
-    <Card className="contributionCard" title={data.estimated ? 'One-year contribution signal (365 days)' : 'One-year contribution signal'} icon={<BarChart3 />} action={data.contributions.activeDays != null ? (data.estimated ? `${data.contributions.activeDays} active days · est.` : `${data.contributions.activeDays} active days`) : 'Activity unobserved'}>
+    <Card className="contributionCard" title={data.estimated ? 'Public event estimates · up to 30 days' : 'Contribution calendar · 365 days'} icon={<BarChart3 />} action={data.contributions.activeDays != null ? (data.estimated ? `${data.contributions.activeDays} active days · est.` : `${data.contributions.activeDays} active days`) : 'Activity unobserved'}>
       <ContributionHeatmap data={data} />
     </Card>
   )
 
   const trendCard = (
-    <Card className="cardWeeklyTrend" title="8-week contribution trend" icon={<BarChart3 />} action="Contribution calendar">
-      <div className="chart">
-        <ResponsiveContainer width="100%" height="100%">
-          <AreaChart data={weeklyActivity}>
-            <defs>
-              <linearGradient id="fillArsenic" x1="0" y1="0" x2="0" y2="1">
-                <stop offset="0%" stopColor="#C96A45" stopOpacity=".42" />
-                <stop offset="100%" stopColor="#C96A45" stopOpacity="0" />
-              </linearGradient>
-            </defs>
-            <CartesianGrid strokeDasharray="3 3" stroke="var(--grid)" />
-            <XAxis dataKey="week" stroke="var(--muted)" fontSize={11} />
-            <YAxis allowDecimals={false} stroke="var(--muted)" fontSize={11} />
-            <Tooltip contentStyle={{ background: 'var(--card)', border: '1px solid var(--border)', borderRadius: 12, color: 'var(--text)' }} />
-            <Area type="monotone" dataKey="activity" stroke="#C96A45" fill="url(#fillArsenic)" strokeWidth={2.5} />
-          </AreaChart>
-        </ResponsiveContainer>
-      </div>
+    <Card className="cardWeeklyTrend" title="8-week contribution trend" icon={<BarChart3 />} action={weeklyActivity.some(week => week.partial) ? '* Partial week · gaps unknown' : 'UTC calendar'}>
+      <RouteBoundary chart>
+        <Suspense fallback={<div className="chart loading"><span className="pulseDot" /> Loading chart…</div>}>
+          <WeeklyTrendChart data={weeklyActivity} />
+        </Suspense>
+      </RouteBoundary>
+      <ChartData
+        label="Weekly contribution data"
+        columns={['Week (UTC)', data.estimated ? 'Estimated contributions' : 'Contributions']}
+        rows={weeklyActivity.map(week => [
+          week.week,
+          week.activity == null ? 'Unobserved' : `${week.activity} · ${week.observedDays} of 7 days observed`,
+        ])}
+      />
     </Card>
   )
 
   const languagesCard = (
-    <Card className="cardLanguages" title="Language mix by code volume" icon={<Code2 />} action={`${languages.length} detected`}>
+    <Card className="cardLanguages" title={byRepository ? 'Primary language by repository' : 'Language mix by bytes'} icon={<Code2 />} action={`${languages.length} detected`}>
       <div className="languageList">
         {languages.length ? languages.map((item) => (
           <div className="langRow" key={item.name}>
@@ -1106,7 +1074,12 @@ function DashboardContent({
           </div>
         )) : <Empty text="No language data found." />}
       </div>
-      <p className="mutedSmall">{data.authenticated ? 'Aggregated from repository language byte counts.' : 'Public-mode fallback: primary language signals. Add GITHUB_TOKEN for code-volume accuracy.'}</p>
+      <p className="mutedSmall">
+        {byRepository ? 'Share of analyzed repositories by primary language.' : 'Share of reported language bytes.'}
+        {languageCoverage && languageCoverage.unknownRepositories > 0 && ` Unknown language in ${languageCoverage.unknownRepositories} repos${byRepository ? ` (${languageCoverage.unknownPct}%)` : ''}.`}
+        {languageCoverage && languageCoverage.omitted > 0 && ` Other languages ${languageCoverage.omittedPct}%.`}
+        {languageCoverage?.incomplete && ' Some byte totals are unavailable.'}
+      </p>
     </Card>
   )
 
@@ -1138,22 +1111,21 @@ function DashboardContent({
             <span>Public API mode</span>
           </div>
           <p>
-            Activity metrics are estimated from GitHub's public events feed (approximately the last 90 days or up to 300 events). They do not represent verified official GitHub contribution totals. Private contributions, older activity, and web-only edits may be omitted.
+            The public feed covers up to 30 days. Arsenic reads at most 200 events. Estimates count eligible actions only. Missing dates remain unknown.
           </p>
           {!sessionUser && (
             <div className="estimatePrompt">
               <a className="textLink" href="/auth/github">
-                <LogIn size={13} /> Sign in with GitHub for higher rate limits and to include your own private contributions
+                <LogIn size={13} /> For your own profile, GitHub sign-in with read:user can enable a calendar and private totals when available.
               </a>
             </div>
           )}
         </div>
       )}
-      {!data.authenticated && !data.estimated && <div className="notice"><LogIn size={16} /> Public API mode: activity is estimated from GitHub's public events feed (about the last 90 days). Add <code>GITHUB_TOKEN</code> on the server for the full contribution calendar and exact language volume.</div>}
       {data.api.graphqlRemaining !== null && (
         <div className="rateBar">
           <span>GitHub GraphQL remaining: <b>{data.api.graphqlRemaining}</b></span>
-          <span>Cache: {Math.round(data.api.cacheTtlSeconds / 60)} min</span>
+          <span>{data.privateContributions ? 'Private view' : `Public cache freshness: ${Math.round(data.api.cacheTtlSeconds / 60)} min`}</span>
           {privateForSelf && (
             data.privateContributions ? (
               data.contributions.privateContributionCount > 0 ? (
@@ -1193,6 +1165,7 @@ function DashboardContent({
         <DeveloperIntelligenceOverview data={data} />
       </section>
 
+      <h2 className="srOnly">Activity and Intelligence</h2>
       <section id="activity" className="dashboardColumns" aria-label="Activity and Intelligence">
         <div className="dashboardCol dashboardColLeft">
           {dimensionsCard}
@@ -1214,7 +1187,7 @@ function DashboardContent({
         <div className="sectionHead">
           <div>
             <h2>Repository portfolio</h2>
-            <p>{data.repos.length} {data.repos.length === 1 ? 'repository' : 'repositories'} analyzed with health signals instead of a fixed six-card preview.</p>
+            <p>{data.repos.length} {data.repos.length === 1 ? 'repository' : 'repositories'} analyzed{coverage && !coverage.isComplete ? ' · partial coverage' : ''}{coverage?.retrievedRepos != null ? ` · ${coverage.retrievedRepos} of up to ${coverage.retrievalCap} retrieved` : ''}.</p>
           </div>
           {data.repos.length > 0 && (
             <div className="filters">
@@ -1224,10 +1197,11 @@ function DashboardContent({
                 <option value="watch">Watch</option>
                 <option value="stale">Stale</option>
                 <option value="archived">Archived</option>
+                <option value="unknown">Unknown push date</option>
               </select>
               <select aria-label="Repository language filter" value={language} onChange={(e) => setLanguage(e.target.value)}>
                 <option value="all">All languages</option>
-                {data.languages.map((item) => <option key={item.name} value={item.name}>{item.name}</option>)}
+                {[...new Set(data.repos.map(repo => repo.language).filter(Boolean))].map(name => <option key={name} value={name ?? ''}>{name}</option>)}
               </select>
               <select aria-label="Repository sort" value={sort} onChange={(e) => setSort(e.target.value as typeof sort)}>
                 <option value="updated">Recently updated</option>
@@ -1242,7 +1216,7 @@ function DashboardContent({
           <div className="emptyRepoCard">
             <FolderGit2 size={24} />
             <div>
-              <h4>No public repositories to analyze</h4>
+              <h3>No public repositories to analyze</h3>
               <p>@{user.login} does not have any accessible public repositories. Valid profile information, bio, and public activity signals remain visible above.</p>
             </div>
           </div>
@@ -1253,6 +1227,7 @@ function DashboardContent({
         )}
       </section>
 
+      <h2 className="srOnly">Insights and recent activity</h2>
       <section id="insights" className="dashboardGrid bottom">
         <DeveloperSummaryCard
           data={data}
@@ -1262,7 +1237,7 @@ function DashboardContent({
           onGenerate={aiSummary}
         />
         <Card title="Recent GitHub activity" icon={<Activity />} action={`${data.events.length} events`}>
-          <div className="events">{data.events.slice(0, 8).map((event) => <div className="event" key={event.id}><div className="eventIcon"><CheckCircle2 size={15} /></div><div><b>{event.type.replace('Event', '')}</b><small>{event.repo.name} · {relativeDays(event.created_at)}d ago</small></div></div>)}</div>
+          <div className="events">{data.events.slice(0, 8).map((event) => <div className="event" key={event.id ?? event.created_at}><div className="eventIcon"><CheckCircle2 size={15} /></div><div><b>{event.type.replace('Event', '')}</b><small>{event.repo?.name ?? 'Repository unavailable'} · {relativeDays(event.created_at)}d ago</small></div></div>)}</div>
         </Card>
       </section>
 
@@ -1279,12 +1254,12 @@ function DashboardContent({
               </div>
             </div>
             <div className="shareGrid">
-              <div><b>{data.contributions.total != null ? compactNumber(data.contributions.total) : '—'}</b><span>contributions</span></div>
+              <div><b>{data.contributions.total != null ? compactNumber(data.contributions.total) : '—'}</b><span>{contributionLabel(data)}</span></div>
               <div><b>{data.intelligence ? compactNumber(data.intelligence.adoption.totalStargazersCount.value) : compactNumber(data.repos.reduce((sum, r) => sum + (r.stargazers_count || 0), 0))}</b><span>stars</span></div>
-              <div><b>{data.intelligence ? data.intelligence.maintenance.activeCount.value : data.repos.filter((r) => r.status === 'active').length}</b><span>active repos</span></div>
+              <div><b>{data.intelligence ? data.intelligence.maintenance.activeCount.value : data.repos.filter((r) => r.status === 'active' || r.status === 'watch').length}</b><span>pushed within 90d</span></div>
               <div><b>{data.intelligence ? compactNumber(data.intelligence.reach?.followersCount?.value ?? user.followers) : compactNumber(user.followers)}</b><span>followers</span></div>
             </div>
-            <div className="shareFooter">GitHub Developer Intelligence · arsenic</div>
+            <div className="shareFooter">GitHub Developer Intelligence · arsenic{data.privateContributions && ' · May include private activity'}</div>
           </div>
           <ExportButtons targetId="share-card" />
         </div>
@@ -1317,29 +1292,9 @@ function Toast({ message, type, onClose }: { message: string; type: 'success' | 
   )
 }
 
-function PrivacyModal({ open, onClose }: { open: boolean; onClose: () => void }) {
-  useEffect(() => {
-    if (!open) return
-    const prev = document.body.style.overflow
-    document.body.style.overflow = 'hidden'
-    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') onClose() }
-    window.addEventListener('keydown', onKey)
-    return () => {
-      document.body.style.overflow = prev
-      window.removeEventListener('keydown', onKey)
-    }
-  }, [open, onClose])
-
-  if (!open) return null
-
+function PrivacyModal({ onClose, onViewPolicy }: { onClose: () => void; onViewPolicy: () => void }) {
   return (
-    <div
-      className="privacyOverlay"
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby="privacyTitle"
-      onMouseDown={(e) => { if (e.target === e.currentTarget) onClose() }}
-    >
+    <Modal className="privacyOverlay" titleId="privacyTitle" onClose={onClose}>
       <div className="privacyModal">
         <button type="button" className="privacyCloseBtn" onClick={onClose} aria-label="Close privacy note">
           <X size={18} />
@@ -1353,12 +1308,12 @@ function PrivacyModal({ open, onClose }: { open: boolean; onClose: () => void })
           </div>
         </div>
 
-        <div className="privacyBody">
+        <div className="privacyBody" role="region" aria-label="Privacy details" tabIndex={0}>
           <div className="privacySection">
-            <h4>Requested OAuth Scopes</h4>
+            <h3>Requested OAuth Scopes</h3>
             <div className="scopeItem">
               <code>read:user (GitHub)</code>
-              <span>Read-only access to your public profile identity (avatar, username, display name) for session authentication and elevated API rate limits. When permitted by your GitHub profile settings, it enables GitHub to return aggregate private/internal contribution counts for self-analysis. Arsenic never accesses private repository names, source code, commits, issues, pull requests, or other private repository contents.</span>
+              <span>Read-only access to your GitHub identity. A verified read:user grant lets us request your own calendar. GitHub may include aggregate private contributions according to your visibility settings. Arsenic never accesses private repository names, source code, commits, issues, pull requests, or other private repository contents.</span>
             </div>
             <div className="scopeItem">
               <code>openid, email, profile (Google)</code>
@@ -1367,27 +1322,27 @@ function PrivacyModal({ open, onClose }: { open: boolean; onClose: () => void })
           </div>
 
           <div className="privacySection">
-            <h4>What Arsenic Uses Permissions For</h4>
+            <h3>What Arsenic Uses Permissions For</h3>
             <ul>
-              <li><strong>Higher API rate limits (GitHub only):</strong> GitHub sign-in lifts API capacity from 60 req/hr (guest) to 5,000 req/hr. Google sign-in uses the shared server token.</li>
+              <li><strong>Search limits:</strong> Either sign-in removes the guest search cap. GitHub can use your own read:user grant for your profile. Google and other public requests share the server token when configured. Otherwise they use public REST estimates. API, service and summary limits still apply.</li>
               <li><strong>Self-analytics (GitHub only):</strong> Permits GitHub to supply aggregate private/internal contribution counts on your personal dashboard if enabled in your GitHub profile settings. Private contribution counts are not guaranteed if your GitHub profile visibility is restricted. Arsenic does not read private repository code, issues, or commits.</li>
               <li><strong>Zero write operations:</strong> Arsenic requests strictly read-only scopes (<code>read:user</code>). It does not request repository permissions (no <code>repo</code> scope), does not request private email access (no <code>user:email</code> scope), cannot view private code or repositories, and cannot create repositories, commit code, push changes, or alter account settings.</li>
             </ul>
           </div>
 
           <div className="privacySection">
-            <h4>Data Storage &amp; Session Duration</h4>
+            <h3>Data Storage &amp; Session Duration</h3>
             <ul>
               <li><strong>No persistent database:</strong> Arsenic operates without a database (no PostgreSQL, MongoDB, etc.) and does not write profile data or tokens to disk.</li>
-              <li><strong>Encrypted session cookie:</strong> Tokens are stored inside a sealed, encrypted HTTP-only browser cookie (<code>iron-session</code>) valid for up to 7 days.</li>
-              <li><strong>Immediate revocation on sign-out:</strong> Clicking "Sign out" destroys the session and immediately clears the cookie.</li>
-              <li><strong>In-memory server cache:</strong> Public GitHub dashboard responses are temporarily cached in RAM for up to 10 minutes to respect GitHub API guidelines.</li>
+              <li><strong>Encrypted session cookie:</strong> The sealed HTTP-only browser cookie (<code>iron-session</code>) holds your identity and, for a verified read:user grant, the GitHub token. Sessions last up to 7 days.</li>
+              <li><strong>Sign-out:</strong> Sign-out clears this browser’s session and private views. Provider grants require separate revocation. A copied session can remain valid until expiry or key rotation. Files and clipboard contents stay under your control.</li>
+              <li><strong>In-memory server cache:</strong> Public results have freshness limits. Expired entries can remain in memory until eviction. Summary requests may fetch data from GitHub. Private self-analytics and their summaries bypass shared caches.</li>
             </ul>
           </div>
 
           <div className="privacySection">
-            <h4>Third-Party Sharing &amp; Contact</h4>
-            <p>Arsenic never sells, shares, or transmits user data to third parties, advertising networks, or external telemetry platforms. Authentication takes place directly through official GitHub or Google authorization endpoints.</p>
+            <h3>Third-Party Sharing &amp; Contact</h3>
+            <p>Arsenic uses GitHub for profile requests and GitHub or Google for sign-in. Each successful sign-in replaces the previous identity. Arsenic does not sell data or send it to advertising networks.</p>
             <p>For privacy inquiries, contact: <a href="mailto:arsenic.helpdesk@gmail.com">arsenic.helpdesk@gmail.com</a></p>
           </div>
         </div>
@@ -1396,18 +1351,14 @@ function PrivacyModal({ open, onClose }: { open: boolean; onClose: () => void })
           <button
             type="button"
             className="outlineBtn"
-            onClick={() => {
-              onClose()
-              pushRoute('/privacy')
-              window.scrollTo({ top: 0, behavior: 'smooth' })
-            }}
+            onClick={onViewPolicy}
           >
             View Full Privacy Policy →
           </button>
           <button type="button" className="primaryBtn" onClick={onClose}>Understood</button>
         </div>
       </div>
-    </div>
+    </Modal>
   )
 }
 
@@ -1422,7 +1373,7 @@ function Footer({ onOpenPrivacy }: { onOpenPrivacy: () => void }) {
             <img className="brandLogo footerLogo" src="/assets/arsenic-logo.svg" alt="Arsenic" />
           </div>
           <p className="footerDescription">
-            GitHub developer intelligence, contribution analytics and repository health scoring.
+            GitHub developer intelligence, contribution analytics and repository maintenance status.
           </p>
         </div>
 
@@ -1461,7 +1412,7 @@ function Footer({ onOpenPrivacy }: { onOpenPrivacy: () => void }) {
           <a href="https://github.com/cgupta21/Arsenic/blob/main/README.md" target="_blank" rel="noopener noreferrer">
             Documentation ↗
           </a>
-          <button type="button" className="footerTextLink" onClick={onOpenPrivacy}>
+          <button type="button" className="footerTextLink" onClick={event => { event.currentTarget.focus(); onOpenPrivacy() }}>
             <ShieldCheck size={14} /> OAuth Transparency
           </button>
         </div>

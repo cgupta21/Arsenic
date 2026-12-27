@@ -582,7 +582,7 @@ describe('M-03 Multidimensional Intelligence & Metric Value Validation', () => {
       expect(absentHtml).not.toContain('999 Followers')
     })
 
-    it('High Reach requires genuinely observed Account Reach >= 100 and does not trigger on stars, partial, ambiguous, or estimated reach', () => {
+    it('Follower counts use observed data without threshold-based reach badges', () => {
       // 1. High stars (500) but low followers (20) -> High Reach MUST NOT appear
       const highStarsLowFollowersHtml = renderToStaticMarkup(
         React.createElement(DeveloperIntelligenceOverview, {
@@ -621,7 +621,8 @@ describe('M-03 Multidimensional Intelligence & Metric Value Validation', () => {
           })
         })
       )
-      expect(lowStarsHighFollowersHtml).toContain('High Reach')
+      expect(lowStarsHighFollowersHtml).toContain('150 Followers')
+      expect(lowStarsHighFollowersHtml).not.toContain('High Reach')
 
       // 3. Partial reach (even with numeric value 200) -> High Reach MUST NOT appear
       const partialReachHtml = renderToStaticMarkup(
@@ -638,6 +639,7 @@ describe('M-03 Multidimensional Intelligence & Metric Value Validation', () => {
         })
       )
       expect(partialReachHtml).not.toContain('High Reach')
+      expect(partialReachHtml).not.toContain('200 Followers')
 
       // 4. Ambiguous zero or unavailable reach -> High Reach MUST NOT appear
       const ambiguousReachHtml = renderToStaticMarkup(

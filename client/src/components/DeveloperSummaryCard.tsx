@@ -1,5 +1,6 @@
-import React from 'react'
-import { Sparkles, AlertCircle, RefreshCw, FolderGit2, GitCommit, Code2, Clock, Info } from 'lucide-react'
+import { timingLabel } from '../../../shared/observations'
+import { useState } from 'react'
+import { Sparkles, AlertCircle, RefreshCw, FolderGit2, GitCommit, Code2, Clock, Info, Copy, Check } from 'lucide-react'
 import type { Dashboard } from '../types'
 import { extractSummaryMetrics } from '../../../shared/summary.js'
 import { compactNumber } from '../lib/analytics'
@@ -12,12 +13,6 @@ export interface DeveloperSummaryCardProps {
   onGenerate: () => void
 }
 
-function formatHour(h: number): string {
-  const period = h < 12 ? 'am' : 'pm'
-  const display = h % 12 || 12
-  return `${display}${period}`
-}
-
 export function DeveloperSummaryCard({
   data,
   summary,
@@ -25,8 +20,20 @@ export function DeveloperSummaryCard({
   summaryError,
   onGenerate,
 }: DeveloperSummaryCardProps) {
+  const [copied, setCopied] = useState(false)
   const metrics = extractSummaryMetrics(data)
   const paragraphs = summary ? summary.split('\n\n').filter(Boolean) : []
+
+  const copySummary = async () => {
+    if (!summary) return
+    try {
+      await navigator.clipboard.writeText(summary)
+      setCopied(true)
+      setTimeout(() => setCopied(false), 1800)
+    } catch {
+      // Clipboard API unavailable in restricted contexts
+    }
+  }
 
   // Build repository breakdown string
   const repoParts: string[] = []
@@ -34,6 +41,7 @@ export function DeveloperSummaryCard({
   if (metrics.repositories.watch > 0) repoParts.push(`${metrics.repositories.watch} watch`)
   if (metrics.repositories.stale > 0) repoParts.push(`${metrics.repositories.stale} stale`)
   if (metrics.repositories.archived > 0) repoParts.push(`${metrics.repositories.archived} archived`)
+  if (metrics.repositories.unknown) repoParts.push(`${metrics.repositories.unknown} unknown`)
   const repoBreakdownStr = repoParts.length > 0 ? repoParts.join(' · ') : '0 repositories'
 
   return (
@@ -78,7 +86,7 @@ export function DeveloperSummaryCard({
         ) : !summary ? (
           <div className="summaryEmptyState">
             <p className="summaryEmptyText">
-              Generate a concise, evidence-based profile summary synthesized directly from Arsenic's verified GitHub telemetry. Analyzes repository health, contribution velocity, language concentration, and commit cadence without external AI or LLM API calls.
+              Generate a concise, evidence-based profile summary synthesized directly from Arsenic's GitHub telemetry. Analyzes repository health, contribution counts, language distribution, and sampled commit timing without external AI or LLM API calls.
             </p>
             <button
               type="button"
@@ -110,14 +118,18 @@ export function DeveloperSummaryCard({
                 </div>
                 <div className="metricSub">
                   {metrics.contributions.eventsUnavailable
-                    ? 'Event feed unindexed'
+                    ? 'Event feed unavailable'
+                    : data.dataQuality?.source === 'rest_event_stream'
+                    ? `${metrics.contributions.activeDays ?? '—'} observed contribution days · up to 30 days`
+                    : data.dataQuality?.source === 'graphql_calendar' && metrics.contributions.coverageStatus === 'partial'
+                    ? `${metrics.contributions.verifiedDays} of 365 calendar days reported`
                     : metrics.contributions.coverageStatus === 'partial'
                     ? (metrics.contributions.oldestEventDate
-                        ? `${metrics.contributions.activeDays ?? 0} active days (since ${metrics.contributions.oldestEventDate})`
+                        ? `${metrics.contributions.activeDays ?? '—'} active days (since ${metrics.contributions.oldestEventDate})`
                         : (metrics.contributions.verifiedDays
-                            ? `${metrics.contributions.activeDays ?? 0} active days (${metrics.contributions.verifiedDays}d observed)`
-                            : `${metrics.contributions.activeDays ?? 0} active days (partial feed)`))
-                    : `${metrics.contributions.activeDays ?? 0} active days (${metrics.contributions.windowDays}d window)`}
+                            ? `${metrics.contributions.activeDays ?? '—'} active days (${metrics.contributions.verifiedDays}d observed)`
+                            : `${metrics.contributions.activeDays ?? '—'} active days (partial feed)`))
+                    : `${metrics.contributions.activeDays ?? '—'} active days (${metrics.contributions.windowDays}d window)`}
                 </div>
               </div>
 
@@ -138,9 +150,9 @@ export function DeveloperSummaryCard({
                   <span className="metricLabel">Primary Technology</span>
                 </div>
                 <div className="metricValue">
-                  {metrics.language ? `${metrics.language.name} (${metrics.language.pct}%)` : 'Multi-language'}
+                  {metrics.language ? `${metrics.language.name} (${metrics.language.pct}%)` : 'Unavailable'}
                 </div>
-                <div className="metricSub">Code volume concentration</div>
+                <div className="metricSub">{data.estimated ? 'Primary language by repository' : 'Share of reported bytes'}</div>
               </div>
 
               <div className="summaryMetricItem">
@@ -150,13 +162,13 @@ export function DeveloperSummaryCard({
                 </div>
                 <div className="metricValue">
                   {metrics.timing
-                    ? `${metrics.timing.weekday}s at ${formatHour(metrics.timing.hour)}`
-                    : (metrics.contributions.eventsUnavailable ? 'Unavailable' : 'Scattered cadence')}
+                    ? timingLabel(metrics.timing)
+                    : 'No distinct peak'}
                 </div>
                 <div className="metricSub">
                   {metrics.timing
                     ? `Based on ${metrics.timing.sampled} commits`
-                    : 'Insufficient commit sample'}
+                    : 'Fewer than 10 samples or tied peaks'}
                 </div>
               </div>
             </div>
@@ -171,8 +183,10 @@ export function DeveloperSummaryCard({
               <div className="summaryNoticeTag isTruncated">
                 <Info size={14} />
                 <span>
-                  {metrics.contributions.oldestEventDate
-                    ? `GitHub Events API coverage begins on ${metrics.contributions.oldestEventDate}. Activity prior to this date in the ${metrics.contributions.windowDays}-day observation window is unobserved.`
+                  {data.dataQuality?.source === 'graphql_calendar'
+                    ? 'Some calendar dates are missing. Only reported days are shown.'
+                    : metrics.contributions.oldestEventDate
+                    ? `Oldest public event on ${metrics.contributions.oldestEventDate}. Missing dates in the ${metrics.contributions.windowDays}-day window remain unknown.`
                     : `Historical event feed coverage is partial or boundary metadata is unavailable. Earlier activity in the requested ${metrics.contributions.windowDays}-day window could not be verified.`}
                 </span>
               </div>
@@ -190,8 +204,17 @@ export function DeveloperSummaryCard({
               ))}
             </div>
 
-            {/* Footer with Refresh button */}
+            {/* Footer with Copy and Refresh actions */}
             <div className="summaryFooter">
+              <button
+                type="button"
+                className="ghostBtn copySummaryBtn"
+                onClick={copySummary}
+                aria-label="Copy summary"
+              >
+                {copied ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}
+                <span>{copied ? 'Copied' : 'Copy summary'}</span>
+              </button>
               <button
                 type="button"
                 className="secondaryBtn refreshSummaryBtn"
@@ -199,7 +222,7 @@ export function DeveloperSummaryCard({
                 disabled={summaryLoading}
                 aria-label="Refresh summary"
               >
-                <RefreshCw size={13} className={summaryLoading ? 'spin' : ''} /> Refresh summary
+                <RefreshCw size={13} className={summaryLoading ? 'spin' : ''} aria-hidden="true" /> Refresh summary
               </button>
             </div>
           </div>

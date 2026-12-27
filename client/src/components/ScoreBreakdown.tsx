@@ -1,5 +1,5 @@
 import { Activity, Award, GitPullRequest, FolderGit2, Users, UsersRound, Zap, Target } from 'lucide-react'
-import type { Dashboard } from '../types'
+import type { Dashboard, MetricValue } from '../types'
 import { compactNumber } from '../lib/analytics'
 
 export interface ScoreBreakdownProps {
@@ -63,38 +63,25 @@ export function ScoreBreakdown({ dashboard, score }: ScoreBreakdownProps) {
       }
     }
 
+    const display = (metric: MetricValue<number>) => metric.value == null ? '—'
+      : (metric.state === 'partial' ? '≥' : '') + compactNumber(metric.value)
     const dimensions = [
       {
-        title: 'Contribution Activity',
+        title: act.source === 'graphql_calendar' ? 'Contribution Activity' : 'Public Event Activity',
         icon: Activity,
         badge: act.source === 'graphql_calendar' ? 'GraphQL Calendar' : 'REST Public Events',
-        stats: [
-          {
-            label: 'Active Days',
-            value: (act.source === 'graphql_calendar' ? act.recordedContributionDaysCount.value : act.observedPublicEventDaysCount.value) ?? '—'
-          },
-          {
-            label: 'Total Output',
-            value: (act.source === 'graphql_calendar' ? act.totalRecordedContributions.value : act.totalObservedPublicEvents.value) != null
-              ? compactNumber((act.source === 'graphql_calendar' ? act.totalRecordedContributions.value : act.totalObservedPublicEvents.value)!)
-              : '—'
-          },
-          {
-            label: 'Current Streak',
-            value: (act.source === 'graphql_calendar' ? act.contributionCurrentStreakDays.value : null) != null
-              ? `${(act.source === 'graphql_calendar' ? act.contributionCurrentStreakDays.value : null)}d`
-              : '—'
-          },
-          {
-            label: 'Longest Streak',
-            value: (act.source === 'graphql_calendar' ? act.contributionLongestStreakDays.value : act.observedPublicEventDateStreakDays.value) != null
-              ? `${(act.source === 'graphql_calendar' ? act.contributionLongestStreakDays.value : act.observedPublicEventDateStreakDays.value)}d`
-              : '—'
-          }
+        stats: act.source === 'graphql_calendar' ? [
+          { label: 'Contribution days', value: display(act.recordedContributionDaysCount) },
+          { label: 'Calendar contributions', value: display(act.totalRecordedContributions) },
+          { label: 'Current streak', value: display(act.contributionCurrentStreakDays) },
+          { label: 'Longest streak', value: display(act.contributionLongestStreakDays) }
+        ] : [
+          { label: 'Event days', value: display(act.observedPublicEventDaysCount) },
+          { label: 'Public events', value: display(act.totalObservedPublicEvents) },
+          { label: 'Longest event streak', value: display(act.observedPublicEventDateStreakDays) }
         ],
-        note: act.source === 'graphql_calendar'
-          ? '365-day observation window'
-          : (act.collectionState === 'complete' ? '90-day observation window' : `Collection: ${act.collectionState}`)
+        note: act.source === 'graphql_calendar' ? `${act.observationWindowDays} UTC dates`
+          : `Up to ${act.observationWindowDays} days · ${act.collectionState.replace('_', ' ')}`
       },
       {
         title: 'Repository Adoption',
@@ -122,23 +109,24 @@ export function ScoreBreakdown({ dashboard, score }: ScoreBreakdownProps) {
         icon: FolderGit2,
         badge: `${maint.repositoryCoverage.observedNonForkRepos} Non-Fork Repos`,
         stats: [
-          { label: 'Active', value: maint.activeCount.value ?? 0 },
-          { label: 'Inactive', value: maint.inactiveCount.value ?? 0 },
+          { label: 'Pushed within 90d', value: maint.activeCount.value ?? 0 },
+          { label: 'Over 90d', value: maint.inactiveCount.value ?? 0 },
           { label: 'Archived', value: maint.archivedCount.value ?? 0 },
           { label: 'Unknown', value: maint.unknownCount.value ?? 0 }
         ],
         note: `Coverage: ${maint.repositoryCoverage.isComplete ? 'Complete non-fork' : 'Sampled non-fork'}`
       },
       {
-        title: 'Community Engagement',
+        title: 'Public Event Actions',
         icon: GitPullRequest,
-        badge: eng.collectionState === 'complete' ? 'Complete Stream' : `Stream: ${eng.collectionState}`,
+        badge: `REST · ${eng.observationWindowDays} days`,
         stats: [
-          { label: 'PR Actions', value: eng.pullRequestEventActionsCount.value ?? '—' },
-          { label: 'Review Actions', value: eng.pullRequestReviewEventActionsCount.value ?? '—' },
-          { label: 'Issue Actions', value: eng.issueEventActionsCount.value ?? '—' }
+          { label: 'PR Actions', value: display(eng.pullRequestEventActionsCount) },
+          { label: 'Review Actions', value: display(eng.pullRequestReviewEventActionsCount) },
+          { label: 'Issue Actions', value: display(eng.issueEventActionsCount) },
+          { label: 'Issue comments', value: display(eng.issueCommentEventActionsCount) }
         ],
-        note: eng.collectionState === 'complete' ? 'Verified event actions in observation window' : 'Telemetry restricted or truncated'
+        note: eng.collectionState === 'complete' ? 'Complete event window' : eng.collectionState === 'unavailable' ? 'Feed unavailable' : 'Partial feed · counts are lower bounds'
       }
     ]
 

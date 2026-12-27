@@ -42,7 +42,34 @@ export function normalizeGithubInput(input: string): {
     return { username: null, error: 'Please paste a GitHub profile URL, not a repository URL.' };
   }
 
-  return validateCandidate(parts[0]);
+  const username = profileSegment(parts[0])
+  return username ? { username } : validateCandidate(parts[0])
+}
+
+// Route segments and stored handles must never be interpreted as full URLs.
+export function profileSegment(segment: string): string | null {
+  try {
+    return validateCandidate(decodeURIComponent(segment).replace(/^@/, '')).username
+  } catch {
+    return null
+  }
+}
+
+export function recentHandles(value: string | null) {
+  try {
+    const entries: unknown = JSON.parse(value || '[]')
+    if (!Array.isArray(entries)) return []
+    const handles = new Map<string, string>()
+    for (const entry of entries) {
+      if (typeof entry !== 'string' || !validateCandidate(entry).username) continue
+      const key = entry.toLowerCase()
+      if (!handles.has(key)) handles.set(key, entry)
+      if (handles.size === 8) break
+    }
+    return [...handles.values()]
+  } catch {
+    return []
+  }
 }
 
 function validateCandidate(candidate: string): { username: string | null; error?: string } {

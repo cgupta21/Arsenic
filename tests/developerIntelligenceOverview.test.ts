@@ -85,6 +85,7 @@ function makeMockDashboard(overrides: Partial<Dashboard> = {}): Dashboard {
       contributionCurrentStreakDays: { state: 'observed', value: 42 },
       contributionLongestStreakDays: { state: 'observed', value: 68 },
       totalRecordedContributions: metricNum(totalContrib),
+      pullRequestContributions: metricNum(prs),
       privateContributionsCount: { state: 'observed', value: 0 }
     },
     adoption: {
@@ -232,9 +233,9 @@ function makeMockDashboard(overrides: Partial<Dashboard> = {}): Dashboard {
       { name: 'HTML', size: 8000, pct: 8, color: '#e34c26' },
     ],
     timing: {
-      commitsSampled: 48,
+      commitsSampled: 82,
       hours: Array.from({ length: 24 }, (_, h) => (h === 14 ? 22 : h === 15 ? 16 : 2)),
-      weekdays: [2, 12, 15, 14, 18, 10, 3],
+      weekdays: [2, 12, 15, 14, 26, 10, 3],
       timezone: 'UTC',
     },
     score: {
@@ -361,11 +362,11 @@ describe('Developer Intelligence Overview in Dashboard', () => {
       expect(html).toContain('Followers')
     })
 
-    it('renders Commits & PRs with accurate formatting and trend', () => {
+    it('renders Calendar contributions with accurate formatting and trend', () => {
       const data = makeMockDashboard()
       const html = renderToStaticMarkup(React.createElement(DeveloperIntelligenceOverview, { data }))
 
-      expect(html).toContain('Commits &amp; PRs')
+      expect(html).toContain('Calendar contributions')
       expect(html).toContain('1,840')
       expect(html).toContain('vs prior 4w')
     })
@@ -383,9 +384,10 @@ describe('Developer Intelligence Overview in Dashboard', () => {
       const data = makeMockDashboard()
       const html = renderToStaticMarkup(React.createElement(DeveloperIntelligenceOverview, { data }))
 
-      expect(html).toContain('PR Velocity')
-      expect(html).toContain('2.9 / wk')
-      expect(html).toContain('High velocity')
+      expect(html).toContain('PR contributions')
+      expect(html).toContain('0.7 / wk')
+      expect(html).toContain('38 in 365 days')
+      expect(html).not.toContain('High velocity')
     })
 
     it('renders Tracked Repos count and aggregated stars', () => {
@@ -403,7 +405,7 @@ describe('Developer Intelligence Overview in Dashboard', () => {
       const html = renderToStaticMarkup(React.createElement(DeveloperIntelligenceOverview, { data }))
 
       expect(html).toContain('Contribution Timing &amp; Density')
-      expect(html).toContain('Peak: 14:00 UTC · Thursday')
+      expect(html).toContain('Hour 14:00 UTC · Day Thursday')
       expect(html).toContain('heatmapCell')
       expect(html).toContain('lvl-')
     })
@@ -491,7 +493,7 @@ describe('Developer Intelligence Overview in Dashboard', () => {
 
       expect(html).toContain('0.0 / wk')
       expect(html).not.toContain('NaN')
-      expect(html).toContain('No recent PRs')
+      expect(html).toContain('0 in 365 days')
       expect(html).toContain('0 Days')
     })
 
@@ -602,7 +604,7 @@ describe('Developer Intelligence Overview in Dashboard', () => {
       expect(html).not.toContain('Clean Branching')
     })
 
-    it('3. Genuine active low-collaboration profile: retains Low Collaboration badge', () => {
+    it('3. Genuine active low-collaboration profile: shows the count without a collaboration judgment', () => {
       const soloData = makeMockDashboard({
         contributions: {
           days: Array.from({ length: 90 }, (_, i) => ({
@@ -647,8 +649,8 @@ describe('Developer Intelligence Overview in Dashboard', () => {
       const html = renderToStaticMarkup(
         React.createElement(DeveloperIntelligenceOverview, { data: soloData })
       )
-      expect(html).toContain('Low Collaboration')
-      expect(html).toContain('title="Limited collaboration signals in observed public activity"')
+      expect(html).not.toContain('Low Collaboration')
+      expect(html).toContain('0 in 365 days')
       expect(html).not.toContain('Solo Cadence')
       expect(html).not.toContain('Clean Branching')
     })
@@ -750,7 +752,7 @@ describe('Developer Intelligence Overview in Dashboard', () => {
       const html = renderToStaticMarkup(
         React.createElement(DeveloperIntelligenceOverview, { data: unavailData })
       )
-      expect(html).toContain('Telemetry Partial')
+      expect(html).toContain('Feed unavailable')
       expect(html).not.toContain('Clean Branching')
       expect(html).not.toContain('Low Collaboration')
       expect(html).not.toContain('Solo Cadence')
@@ -853,10 +855,10 @@ describe('Developer Intelligence Overview in Dashboard', () => {
       const html = renderToStaticMarkup(
         React.createElement(DeveloperIntelligenceOverview, { data: activeRepoData })
       )
-      expect(html).toContain('Active Maintenance')
+      expect(html).toContain('Pushes within 30d')
     })
 
-    it('8. Valid High Velocity, Active Collab, Steady Cadence, and High Reach behavior remains unchanged', () => {
+    it('8. Shows observed counts without labels for velocity, cadence or reach', () => {
       // High Velocity, Steady Cadence & High Reach
       const highVelData = makeMockDashboard({
         score: {
@@ -879,9 +881,10 @@ describe('Developer Intelligence Overview in Dashboard', () => {
       const highVelHtml = renderToStaticMarkup(
         React.createElement(DeveloperIntelligenceOverview, { data: highVelData })
       )
-      expect(highVelHtml).toContain('High Velocity')
-      expect(highVelHtml).toContain('Steady Cadence')
-      expect(highVelHtml).toContain('High Reach')
+      expect(highVelHtml).toContain('45 in 365 days')
+      expect(highVelHtml).not.toContain('High Velocity')
+      expect(highVelHtml).toContain('25 review events')
+      expect(highVelHtml).toContain('150 Followers')
 
       // Active Collab
       const activeCollabData = makeMockDashboard({
@@ -905,10 +908,11 @@ describe('Developer Intelligence Overview in Dashboard', () => {
       const collabHtml = renderToStaticMarkup(
         React.createElement(DeveloperIntelligenceOverview, { data: activeCollabData })
       )
-      expect(collabHtml).toContain('Active Collab')
+      expect(collabHtml).toContain('6 review events')
+      expect(collabHtml).not.toContain('Active Collab')
     })
 
-    it('9. Zero, one, and two rendered badges produce valid UI', () => {
+    it('9. Only observed badges appear for empty and recently pushed portfolios', () => {
       // 0 badges: Dormant user, stale repo, low impact, no streak, no estimate
       const zeroBadgeData = makeMockDashboard({
         repos: [
@@ -1007,12 +1011,12 @@ describe('Developer Intelligence Overview in Dashboard', () => {
         React.createElement(DeveloperIntelligenceOverview, { data: oneBadgeData })
       )
       const oneMatches = oneHtml.match(/class="previewTag/g)
-      expect(oneMatches).toHaveLength(1)
-      expect(oneHtml).toContain('Low Collaboration')
-      expect(oneHtml).toContain('title="Limited collaboration signals in observed public activity"')
+      expect(oneMatches).toBeNull()
+      expect(oneHtml).not.toContain('Low Collaboration')
+      expect(oneHtml).toContain('0 in 365 days')
       expect(oneHtml).not.toContain('Solo Cadence')
 
-      // 2 badges: Active low-collaboration developer with active maintained repo -> Low Collaboration + Active Maintenance
+      // One badge for a recent push
       const twoBadgeData = makeMockDashboard({
         repos: [
           {
@@ -1060,9 +1064,9 @@ describe('Developer Intelligence Overview in Dashboard', () => {
         React.createElement(DeveloperIntelligenceOverview, { data: twoBadgeData })
       )
       const twoMatches = twoHtml.match(/class="previewTag/g)
-      expect(twoMatches).toHaveLength(2)
-      expect(twoHtml).toContain('Low Collaboration')
-      expect(twoHtml).toContain('Active Maintenance')
+      expect(twoMatches).toHaveLength(1)
+      expect(twoHtml).not.toContain('Low Collaboration')
+      expect(twoHtml).toContain('Pushes within 30d')
       expect(twoHtml).not.toContain('Solo Cadence')
     })
   })
@@ -1107,14 +1111,14 @@ describe('Developer Intelligence Overview in Dashboard', () => {
       expect(html).not.toContain('Refreshing Intelligence…')
     })
 
-    it('2. displays the "DEVELOPER PROFILE • ACTIVE" status badge without live repo suffix', () => {
+    it('2. displays the "DEVELOPER PROFILE • SAMPLE" status badge without live repo suffix', () => {
       const html = renderToStaticMarkup(
         React.createElement(DeveloperIntelligenceOverview, {
           data: sampleDashboardData,
           isSample: true,
         })
       )
-      expect(html).toContain('Developer Profile • Active')
+      expect(html).toContain('Developer Profile • Sample')
       expect(html).toContain('@cgupta21')
       expect(html).not.toContain('@cgupta21 / Arsenic')
       expect(html).not.toContain('Public API •')
@@ -1146,24 +1150,24 @@ describe('Developer Intelligence Overview in Dashboard', () => {
         })
       )
       // Highlighted score strip
-      expect(html).toContain('62')
+      expect(html).toContain('159')
       expect(html).toContain('Active Days Recorded')
-      expect(html).toContain('62 Active Days • 24 Non-Fork Repos • 84 Stars • 84 Followers')
-      expect(html).toContain('High Velocity')
-      expect(html).toContain('Steady Cadence')
+      expect(html).toContain('159 Active Days • 24 Non-Fork Repos • 84 Stars • 84 Followers')
+      expect(html).toContain('8 review events')
+      expect(html).toContain('Pushes within 30d')
 
       // 4 metric cards
-      expect(html).toContain('1,842')
+      expect(html).toContain('553')
       expect(html).toContain('-12% vs prior 4w')
-      expect(html).toContain('42 Days')
-      expect(html).toContain('Longest: 68d')
+      expect(html).toContain('4 Days')
+      expect(html).toContain('Longest: 7d')
       expect(html).toContain('0.3 / wk')
-      expect(html).toContain('14 PRs in window')
+      expect(html).toContain('14 in 365 days')
       expect(html).toContain('24')
       expect(html).toContain('84 Stars')
 
       // Timing note and heatmap cells
-      expect(html).toContain('Peak: 05:00 UTC · Friday')
+      expect(html).toContain('Hour 05:00 UTC · Day Friday')
       const cellMatches = html.match(/class="heatmapCell /g)
       expect(cellMatches).toHaveLength(64)
 
@@ -1215,10 +1219,12 @@ describe('Developer Intelligence Overview in Dashboard', () => {
       expect(sampleDashboardData.user.public_repos).toBe(24)
       expect(sampleDashboardData.user.followers).toBe(84)
       expect(sampleDashboardData.repos).toHaveLength(24)
-      expect(sampleDashboardData.contributions.total).toBe(1842)
-      expect(sampleDashboardData.contributions.activeDays).toBe(62)
-      expect(sampleDashboardData.contributions.currentStreak).toBe(42)
-      expect(sampleDashboardData.contributions.longestStreak).toBe(68)
+      expect(sampleDashboardData.contributions.total).toBe(553)
+      expect(sampleDashboardData.contributions.days.reduce((sum, day) => sum + day.contributionCount, 0)).toBe(553)
+      expect(sampleDashboardData.contributions.days.filter(day => day.contributionCount > 0)).toHaveLength(159)
+      expect(sampleDashboardData.contributions.activeDays).toBe(159)
+      expect(sampleDashboardData.contributions.currentStreak).toBe(4)
+      expect(sampleDashboardData.contributions.longestStreak).toBe(7)
       expect(sampleDashboardData.intelligence).toBeDefined()
       expect(sampleDashboardData.intelligence?.schemaVersion).toBe('3.2.0')
 

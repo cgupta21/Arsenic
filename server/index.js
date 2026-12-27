@@ -1,12 +1,16 @@
 import 'dotenv/config'
 import express from 'express'
+import { CALENDAR_DAYS, utcWindow, timestamp, validDate } from '../shared/observations.js'
+import { calendarObservations, contributionsFromEvents, languageDistribution, metric, publicObservations, repositoryHealth, sampleTiming } from './analytics.js'
+import { busy, ExpiringCache, integerSetting, sharedWork } from './resources.js'
+import { GITHUB_REQUEST_TIMEOUT_MS, requestJson } from './upstream.js'
+import { withGuestQuota } from './guestQuota.js'
 import cors from 'cors'
 import helmet from 'helmet'
 import rateLimit from 'express-rate-limit'
-import { getIronSession } from 'iron-session'
+import { getIronSession, sealData, unsealData } from 'iron-session'
 import { createRemoteJWKSet, jwtVerify } from 'jose'
 import crypto from 'node:crypto'
-import { Buffer } from 'node:buffer'
 import path from 'node:path'
 import fs from 'node:fs'
 import { generateDeveloperSummary } from '../shared/summary.js'
@@ -74,17 +78,21 @@ const sessionOptions = {
 const app = express()
 // Render, Railway, Fly etc. terminate TLS in a proxy. Without this, secure cookies are dropped
 // and the rate limiter sees every visitor as the same IP.
-app.set('trust proxy', Number(process.env.TRUST_PROXY || 1))
+app.set('trust proxy', integerSetting('TRUST_PROXY', 1, 0, 10))
 const PORT = Number(process.env.PORT || 5000)
-const TTL = Math.max(60, Number(process.env.CACHE_TTL_SECONDS || 600)) * 1000
+const TTL = Math.max(60, integerSetting('CACHE_TTL_SECONDS', 600, 1, 86400)) * 1000
 const defaultToken = process.env.GITHUB_TOKEN?.trim() || ''
 const clientOrigins = (process.env.CLIENT_ORIGIN || 'http://127.0.0.1:5173,http://localhost:5173')
   .split(',')
   .map((value) => value.trim())
   .filter(Boolean)
 
-const cache = new Map()
+const cache = new ExpiringCache(256, 16 * 1024 * 1024)
 const inflight = new Map()
+
+if (!clientOrigins.length || clientOrigins.some(origin => !/^https?:\/\//.test(origin) || URL.parse(origin)?.origin !== origin)) {
+  throw new Error('Invalid CLIENT_ORIGIN configuration.')
+}
 
 const corsOptions = {
   origin(origin, callback) {
@@ -116,20 +124,12 @@ app.use(
     hsts: isProd ? { maxAge: 31536000, includeSubDomains: true } : false
   })
 )
+app.use(['/api', '/auth'], (req, res, next) => {
+  res.set('Cache-Control', 'private, no-store')
+  if (req.originalUrl.startsWith('/auth/') || req.originalUrl.startsWith('/api/auth/')) res.set('Referrer-Policy', 'no-referrer')
+  next()
+})
 app.use(cors(corsOptions))
-app.use(express.json({ limit: '1mb' }))
-app.use(async (req, res, next) => {
-  try {
-    req.session = await getIronSession(req, res, sessionOptions);
-    next();
-  } catch (e) {
-    console.error('Session initialization error:', e.name, e.message);
-    res.status(500).json({ error: 'Session initialization failed.' });
-  }
-});
-
-const isDebugMode = !isProd || process.env.DEBUG === 'true' || process.env.DEBUG === '1'
-
 const generalLimiter = rateLimit({
   windowMs: 60_000,
   limit: 90,
@@ -137,7 +137,7 @@ const generalLimiter = rateLimit({
   legacyHeaders: false,
   message: { error: 'Too many requests to Arsenic. Please slow down for a moment.' }
 })
-app.use('/api/', generalLimiter)
+app.use((req, res, next) => /^\/api(\/|$)/i.test(req.path) ? generalLimiter(req, res, next) : next())
 
 const authLimiter = rateLimit({
   windowMs: 15 * 60_000,
@@ -146,8 +146,38 @@ const authLimiter = rateLimit({
   legacyHeaders: false,
   message: { error: 'Too many authentication attempts. Please try again later.' }
 })
-app.use('/auth/', authLimiter)
-app.use('/api/auth/', authLimiter)
+app.use((req, res, next) => /^\/(api\/)?auth(\/|$)/i.test(req.path) ? authLimiter(req, res, next) : next())
+
+app.use((req, res, next) => {
+  if (!/^\/(api|auth)(\/|$)/i.test(req.path)) return next()
+  return verifySameOriginOrAllowed(req, res, () => prepareApiRequest(req, res, next))
+})
+
+function prepareApiRequest(req, res, next) {
+  const controller = new AbortController()
+  req.workSignal = globalThis.AbortSignal.any([controller.signal, globalThis.AbortSignal.timeout(17_000)])
+  res.once('close', () => {
+    if (!res.writableFinished) controller.abort()
+  })
+  if ((Number(req.get('content-length')) > 0 || req.get('transfer-encoding')) && !req.is('application/json')) {
+    return res.status(415).json({ error: 'Expected application/json.' })
+  }
+  next()
+}
+app.use(express.json({ limit: '1mb', inflate: false }))
+app.use(async (req, res, next) => {
+  try {
+    req.session = await getIronSession(req, res, sessionOptions);
+    if ((req.session.githubUser || req.session.googleUser) && !isAuthenticated(req)) {
+      destroySession(req, res)
+      clearOAuthCookie(res)
+    }
+    next()
+  } catch {
+    console.error('SESSION_INITIALIZATION_FAILED')
+    res.status(500).json({ error: 'Session initialization failed.' });
+  }
+});
 
 /** CSRF Origin validation for state-changing requests */
 function verifySameOriginOrAllowed(req, res, next) {
@@ -179,30 +209,19 @@ function verifySameOriginOrAllowed(req, res, next) {
 // Deterministic summaries are local and free, but the endpoint is rate-limited to prevent abuse.
 const summaryLimiter = rateLimit({
   windowMs: 10 * 60_000,
-  limit: Number(process.env.SUMMARY_LIMIT_PER_10_MIN || 5),
+  limit: integerSetting('SUMMARY_LIMIT_PER_10_MIN', 5, 1, 10000),
   standardHeaders: 'draft-8',
   legacyHeaders: false,
   message: { error: 'Summary limit reached. Please try again in a few minutes.' }
 })
-const SUMMARY_DAILY_CAP = Number(process.env.SUMMARY_DAILY_CAP || 200)
-const summaryCache = new Map()
+const SUMMARY_DAILY_CAP = integerSetting('SUMMARY_DAILY_CAP', 200, 1, 100000)
+const summaryCache = new ExpiringCache(200, 1024 * 1024)
+const summaryInflight = new Map()
+let daily = { day: '', count: 0 }
 
 function setSummaryCache(key, summary) {
-  const now = Date.now()
-  if (summaryCache.size > 200) {
-    for (const [k, v] of summaryCache) {
-      if (v.expires <= now) summaryCache.delete(k)
-    }
-  }
-  if (summaryCache.size > 200) {
-    const oldestKey = summaryCache.keys().next().value
-    if (oldestKey) summaryCache.delete(oldestKey)
-  }
-  summaryCache.set(key, { summary, expires: now + 60 * 60 * 1000 })
+  summaryCache.set(key, { summary, expires: Date.now() + 60 * 60 * 1000 })
 }
-
-let summaryDay = new Date().toISOString().slice(0, 10)
-let summaryCount = 0
 
 const headersFor = (authToken) => {
   const headers = {
@@ -232,140 +251,54 @@ function cacheKey(username, tierOrScope = 'public') {
   return `v3:${normUser}::public`
 }
 
-async function cachedDashboard(key, producer, onStoreKey = null) {
+async function cachedDashboard(key, producer, onStoreKey = null, signal) {
   const existing = cache.get(key)
-  if (existing && existing.expires > Date.now()) {
-    // M-03 Cache Versioning: prevent legacy score-shaped cached payloads without intelligence or with legacy score from being returned
-    if (existing.value && (!existing.value.intelligence || existing.value.score !== undefined)) {
-      cache.delete(key)
-    } else {
-      const hit = clone(existing.value)
-      if (hit.api) hit.api.cached = true
-      return hit
-    }
+  if (existing?.value?.intelligence && existing.value.score === undefined &&
+      !existing.value.privateContributions && !existing.value.contributions?.privateContributionCount) {
+    const hit = clone(existing.value)
+    if (hit.api) hit.api.cached = true
+    return hit
   }
-  if (cache.size > 500) {
-    for (const [k, v] of cache) if (v.expires <= Date.now()) cache.delete(k)
-  }
-
-  if (inflight.has(key)) return clone(await inflight.get(key))
-
-  const promise = producer()
-    .then((value) => {
-      const storeKey = (typeof onStoreKey === 'function' ? onStoreKey(value) : null) || key
+  if (existing) cache.delete(key)
+  const result = await sharedWork(inflight, key, async workSignal => {
+    const value = await producer(workSignal)
+    workSignal.throwIfAborted()
+    if (!value.privateContributions && !value.contributions?.privateContributionCount) {
+      const storeKey = onStoreKey?.(value) || key
       cache.set(storeKey, { value: clone(value), expires: Date.now() + TTL })
-      return value
-    })
-    .finally(() => inflight.delete(key))
-
-  inflight.set(key, promise)
-  return clone(await promise)
+    }
+    return value
+  }, signal)
+  return clone(result)
 }
-
-function rateInfoFromResponse(response) {
-  return {
-    remaining: response.headers.get('x-ratelimit-remaining'),
-    limit: response.headers.get('x-ratelimit-limit'),
-    reset: response.headers.get('x-ratelimit-reset'),
-    retryAfter: response.headers.get('retry-after')
-  }
-}
-
-const GITHUB_REQUEST_TIMEOUT_MS = Number(process.env.GITHUB_FETCH_TIMEOUT_MS || 9000)
 
 async function githubRest(pathname, authToken = defaultToken, options = {}) {
-  const controller = new AbortController()
-  const timeoutId = setTimeout(() => controller.abort(), GITHUB_REQUEST_TIMEOUT_MS)
-  if (options.signal) {
-    options.signal.addEventListener('abort', () => controller.abort())
-  }
-  try {
-    const response = await fetch(`https://api.github.com${pathname}`, {
-      ...options,
-      signal: controller.signal,
-      headers: {
-        ...headersFor(authToken),
-        ...(options.headers || {})
-      }
-    })
-    clearTimeout(timeoutId)
-    const rate = rateInfoFromResponse(response)
-    const text = await response.text()
-    let body = null
-    try { body = text ? JSON.parse(text) : null } catch { body = { message: text } }
-
-    if (!response.ok) {
-      const error = new Error(body?.message || `GitHub API returned ${response.status}`)
-      error.status = response.status
-      error.rate = rate
-      error.body = body
-      throw error
-    }
-
-    return { body, rate }
-  } catch (caught) {
-    clearTimeout(timeoutId)
-    if (caught.name === 'AbortError' && !options.signal?.aborted) {
-      const error = new Error(`GitHub request to ${pathname} timed out after ${GITHUB_REQUEST_TIMEOUT_MS / 1000}s.`)
-      error.status = 504
-      throw error
-    }
-    throw caught
-  }
+  const { signal, retry = false } = options
+  const { body, rate, headers } = await requestJson('https://api.github.com' + pathname, {
+    signal, headers: headersFor(authToken)
+  }, retry)
+  return { body, rate, scopes: parseGrantedScopes(headers.get('x-oauth-scopes')) }
 }
 
-async function githubGraphQL(query, variables, authToken, options = {}) {
-  if (!authToken) return null
-  const controller = new AbortController()
-  const timeoutId = setTimeout(() => controller.abort(), GITHUB_REQUEST_TIMEOUT_MS)
-  if (options.signal) {
-    options.signal.addEventListener('abort', () => controller.abort())
+async function githubGraphQL(query, variables, authToken, signal) {
+  const { body, rate } = await requestJson('https://api.github.com/graphql', {
+    method: 'POST', signal,
+    headers: { ...headersFor(authToken), 'Content-Type': 'application/json' },
+    body: JSON.stringify({ query, variables })
+  })
+  const user = body.data?.user
+  if (!user || typeof user.login !== 'string' || !GITHUB_USERNAME_REGEX.test(user.login) ||
+      !Array.isArray(user.repositories?.nodes) || user.repositories.nodes.some(repo => !repo || typeof repo !== 'object') ||
+      !Array.isArray(user.contributionsCollection?.contributionCalendar?.weeks)) {
+    throw Object.assign(new Error('Invalid GitHub profile.'), { status: 502 })
   }
-  try {
-    const response = await fetch('https://api.github.com/graphql', {
-      method: 'POST',
-      signal: controller.signal,
-      headers: {
-        ...headersFor(authToken),
-        'Content-Type': 'application/json'
-      },
-      body: JSON.stringify({ query, variables })
-    })
-    clearTimeout(timeoutId)
-    const rate = rateInfoFromResponse(response)
-    const body = await response.json().catch(() => ({}))
-
-    if (!response.ok || body.errors?.length) {
-      const isUserNotFound = body.errors?.some((error) => error.type === 'NOT_FOUND' || error.message?.includes('Could not resolve to a User'))
-      if (isUserNotFound) {
-        const error = new Error(`GitHub user "${variables.login}" was not found.`)
-        error.status = 404
-        throw error
-      }
-
-      const message = body.errors?.map((error) => error.message).join('; ') || `GitHub GraphQL returned ${response.status}`
-      const error = new Error(message)
-      error.status = response.status || 400
-      error.rate = rate
-      error.body = body
-      throw error
-    }
-
-    return { body: body.data, rate }
-  } catch (caught) {
-    clearTimeout(timeoutId)
-    if (caught.name === 'AbortError' && !options.signal?.aborted) {
-      const error = new Error(`GitHub GraphQL request timed out after ${GITHUB_REQUEST_TIMEOUT_MS / 1000}s.`)
-      error.status = 504
-      throw error
-    }
-    throw caught
-  }
+  return { body: body.data, rate }
 }
 
 const dashboardQuery = `
 query($login:String!,$from:DateTime!,$to:DateTime!,$cursor:String) {
   user(login:$login) {
+    databaseId
     login
     name
     avatarUrl
@@ -376,6 +309,7 @@ query($login:String!,$from:DateTime!,$to:DateTime!,$cursor:String) {
     createdAt
     followers { totalCount }
     following { totalCount }
+    ownedPublicRepositories: repositories(first:1, ownerAffiliations:OWNER, privacy:PUBLIC) { totalCount }
     repositories(first:100, after:$cursor, ownerAffiliations:OWNER, privacy:PUBLIC, isFork:false, orderBy:{field:PUSHED_AT,direction:DESC}) {
       totalCount
       pageInfo { hasNextPage endCursor }
@@ -390,9 +324,11 @@ query($login:String!,$from:DateTime!,$to:DateTime!,$cursor:String) {
         pushedAt
         isFork
         isArchived
+        isPrivate
         primaryLanguage { name color }
         issues(states:OPEN) { totalCount }
         languages(first:10, orderBy:{field:SIZE,direction:DESC}) {
+          totalSize
           edges { size node { name color } }
         }
       }
@@ -414,268 +350,136 @@ query($login:String!,$from:DateTime!,$to:DateTime!,$cursor:String) {
   rateLimit { limit remaining used resetAt cost }
 }`
 
-async function fetchPublicEvents(username, authToken) {
-  try {
-    const { body } = await githubRest(`/users/${encodeURIComponent(username)}/events/public?per_page=100`, authToken)
-    return Array.isArray(body) ? body : []
-  } catch {
-    return []
+async function fetchPublicEvents(username, authToken, signal) {
+  const endpoint = `/users/${encodeURIComponent(username)}/events/public?per_page=100`
+  const read = async path => {
+    const { body } = await githubRest(path, authToken, { signal })
+    if (!Array.isArray(body) || body.some(event => !event || typeof event !== 'object')) throw new Error('Invalid events.')
+    return body.slice(0, 100)
   }
+  const first = await read(endpoint).catch(() => null)
+  if (!first || first.length < 100) return { events: first }
+  const second = await read(endpoint + '&page=2').catch(() => null)
+  if (!second) return { events: first, pageState: 'incomplete' }
+  return { events: first.concat(second), pageState: second.length === 100 ? 'limit_reached' : undefined }
 }
 
-async function fetchGraphQLBundle(username, authToken) {
-  const end = new Date()
-  const start = new Date(end)
-  start.setFullYear(end.getFullYear() - 1)
+async function fetchGraphQLBundle(username, authToken, subjectId, signal, now) {
+  const window = utcWindow(now, CALENDAR_DAYS)
+  const start = new Date(window.observationWindowStart)
+  const end = now
   const data = await githubGraphQL(dashboardQuery, {
     login: username,
     from: start.toISOString(),
     to: end.toISOString(),
     cursor: null
-  }, authToken)
-
-  if (!data?.body?.user) return null
+  }, authToken, signal)
 
   const first = data.body.user
-  let nodes = first.repositories.nodes || []
+  if (subjectId && (first.databaseId !== subjectId || first.login?.toLowerCase() !== username.toLowerCase())) {
+    throw expiredGithubIdentity()
+  }
+  let nodes = first.repositories.nodes.slice(0, 100)
   let pageInfo = first.repositories.pageInfo
+  let paginationFailed = false
 
   for (let page = 0; page < 2 && pageInfo?.hasNextPage; page += 1) {
-    const next = await githubGraphQL(dashboardQuery, {
-      login: username,
-      from: start.toISOString(),
-      to: end.toISOString(),
-      cursor: pageInfo.endCursor
-    }, authToken)
-    const nextUser = next.body.user
-    nodes = nodes.concat(nextUser.repositories.nodes || [])
-    pageInfo = nextUser.repositories.pageInfo
+    try {
+      const next = await githubGraphQL(dashboardQuery, {
+        login: username, from: start.toISOString(), to: end.toISOString(), cursor: pageInfo.endCursor
+      }, authToken, signal)
+      const nextUser = next.body.user
+      if (subjectId && nextUser.databaseId !== subjectId) throw expiredGithubIdentity()
+      nodes = nodes.concat(nextUser.repositories.nodes.slice(0, 100))
+      pageInfo = nextUser.repositories.pageInfo
+    } catch (error) {
+      if (signal.aborted || error.identityExpired || error.explicitThrottle || [401, 403, 429].includes(error.status)) throw error
+      paginationFailed = true
+      break
+    }
   }
 
+  const events = await fetchPublicEvents(username, authToken, signal)
   return {
+    ...events, paginationFailed, hasNextPage: Boolean(pageInfo?.hasNextPage),
+    retrievedRepos: nodes.length,
     user: {
+      ...(subjectId ? { id: first.databaseId } : {}),
       login: first.login,
       name: first.name,
       avatar_url: first.avatarUrl,
       bio: first.bio,
       html_url: first.url,
-      public_repos: first.repositories.totalCount || nodes.length,
-      followers: first.followers?.totalCount || 0,
-      following: first.following?.totalCount || 0,
+      public_repos: first.ownedPublicRepositories?.totalCount ?? first.repositories.totalCount ?? null,
+      followers: first.followers?.totalCount ?? null,
+      following: first.following?.totalCount ?? null,
       created_at: first.createdAt || null,
       location: first.location || null,
       blog: first.websiteUrl || null
     },
-    repos: nodes,
-    events: await fetchPublicEvents(username, authToken),
+    repos: nodes.filter(repo => !repo.isPrivate),
     contributions: first.contributionsCollection,
     graphqlRate: data.body.rateLimit,
     totalRepoCount: first.repositories.totalCount
   }
 }
 
-// Without a token there is no GraphQL contribution calendar, so approximate one from the public
-// events feed mapped across the full 365-day observation window. The UI labels this as estimated.
-function contributionsFromEvents(events = [], options = {}) {
-  const eventsUnavailable = Boolean(options.eventsUnavailable || events === null)
-  const windowDays = 365
-  const counts = new Map()
-  let prs = 0
-  let issues = 0
-  let reviews = 0
-  let oldestTimestamp = null
-
-  const validEvents = Array.isArray(events) ? events : []
-
-  if (!eventsUnavailable) {
-    for (const event of validEvents) {
-      const rawDate = event?.created_at
-      if (!rawDate) continue
-      const dateObj = new Date(rawDate)
-      if (isNaN(dateObj.getTime())) continue
-
-      const day = dateObj.toISOString().slice(0, 10)
-      const time = dateObj.getTime()
-      if (oldestTimestamp === null || time < oldestTimestamp) {
-        oldestTimestamp = time
-      }
-
-      const weight = event.type === 'PushEvent' ? Math.max(1, event.payload?.commits?.length || event.payload?.size || 1) : 1
-      counts.set(day, (counts.get(day) || 0) + weight)
-      if (event.type === 'PullRequestEvent') prs += 1
-      if (event.type === 'IssuesEvent') issues += 1
-      if (event.type === 'PullRequestReviewEvent') reviews += 1
-    }
+async function fetchPublicBundle(username, authToken, signal) {
+  const controller = new AbortController()
+  const group = globalThis.AbortSignal.any([signal, controller.signal])
+  const profile = '/users/' + encodeURIComponent(username)
+  const [userRes, reposRes, events] = await Promise.all([
+    githubRest(profile, authToken, { signal: group, retry: true }),
+    githubRest(profile + '/repos?per_page=100&sort=updated', authToken, { signal: group, retry: true }),
+    fetchPublicEvents(username, authToken, group)
+  ]).catch(error => {
+    controller.abort()
+    throw error
+  })
+  if (typeof userRes.body.login !== 'string' || !GITHUB_USERNAME_REGEX.test(userRes.body.login) ||
+      !Array.isArray(reposRes.body) || reposRes.body.some(repo => !repo || typeof repo !== 'object')) {
+    throw Object.assign(new Error('Invalid GitHub response.'), { status: 502 })
   }
 
-  const oldestEventDate = oldestTimestamp ? new Date(oldestTimestamp).toISOString().slice(0, 10) : null
-  const today = new Date()
-  const cutoffDate = new Date(Date.UTC(today.getUTCFullYear(), today.getUTCMonth(), today.getUTCDate() - (windowDays - 1)))
-  const cutoffIso = cutoffDate.toISOString().slice(0, 10)
-
-  // If we fetched the maximum page capacity (e.g. 100 or 200 events) and the oldest event is newer than the 365-day cutoff,
-  // then earlier days were not observed due to GitHub event pagination limits.
-  const isTruncated = eventsUnavailable
-    ? true
-    : (options.collectionState ? (options.collectionState === 'limit_reached' || options.collectionState === 'incomplete') : ((validEvents.length === 100 || validEvents.length >= 200) && oldestEventDate !== null && oldestEventDate > cutoffIso))
-  const collectionState = options.collectionState || (eventsUnavailable ? 'unavailable' : (isTruncated ? 'limit_reached' : 'complete'))
-
-  const contributionDays = []
-  for (let offset = windowDays - 1; offset >= 0; offset -= 1) {
-    const d = new Date(Date.UTC(today.getUTCFullYear(), today.getUTCMonth(), today.getUTCDate() - offset))
-    const date = d.toISOString().slice(0, 10)
-    const isObserved = !eventsUnavailable && (!isTruncated || !oldestEventDate || date >= oldestEventDate)
-    contributionDays.push({
-      date,
-      contributionCount: counts.get(date) || 0,
-      weekday: d.getUTCDay(),
-      isObserved
-    })
-  }
-
-  const observedDays = contributionDays.filter((d) => d.isObserved)
-  const observedDaysCount = eventsUnavailable ? 0 : (observedDays.length || 1)
-  const total = eventsUnavailable ? null : contributionDays.reduce((sum, day) => sum + day.contributionCount, 0)
-
-  return {
-    totalPullRequestContributions: eventsUnavailable ? null : prs,
-    totalIssueContributions: eventsUnavailable ? null : issues,
-    totalPullRequestReviewContributions: eventsUnavailable ? null : reviews,
-    restrictedContributionsCount: 0,
-    contributionCalendar: { totalContributions: total, weeks: [{ contributionDays }] },
-    dataQuality: {
-      observationWindowDays: windowDays,
-      isEstimated: true,
-      isTruncated,
-      collectionState,
-      eventsUnavailable,
-      oldestEventDate,
-      eventCount: validEvents.length,
-      observedDaysCount
-    }
-  }
-}
-
-async function fetchPublicBundle(username, authToken) {
-  const [userRes, reposRes, eventsRes] = await Promise.all([
-    githubRest(`/users/${encodeURIComponent(username)}`, authToken),
-    githubRest(`/users/${encodeURIComponent(username)}/repos?per_page=100&sort=updated`, authToken),
-    githubRest(`/users/${encodeURIComponent(username)}/events/public?per_page=100`, authToken)
-      .catch((err) => ({ body: null, rate: null, error: err }))
-  ])
-
-  const user = userRes.body
-  const userRate = userRes.rate
-  const repos = Array.isArray(reposRes.body) ? reposRes.body : []
-  const reposRate = reposRes.rate
-  const eventsFailed = eventsRes.body === null
-  const events = Array.isArray(eventsRes.body) ? eventsRes.body : []
-  const eventsRate = eventsRes.rate
-
-  const pages = [repos]
+  const { login, name, avatar_url, bio, html_url, public_repos, followers, following, created_at, location, blog } = userRes.body
+  const user = { login, name, avatar_url, bio, html_url, public_repos, followers, following, created_at, location, blog }
+  const repos = reposRes.body.slice(0, 100)
+  let paginationFailed = false
   if (repos.length === 100) {
     try {
-      const { body: next } = await githubRest(`/users/${encodeURIComponent(username)}/repos?per_page=100&page=2&sort=updated`, authToken)
-      if (Array.isArray(next)) pages.push(next)
+      const { body: next } = await githubRest(profile + '/repos?per_page=100&page=2&sort=updated', authToken, { signal })
+      if (!Array.isArray(next) || next.some(repo => !repo || typeof repo !== 'object')) throw new Error('Invalid repositories.')
+      repos.push(...next.slice(0, 100))
     } catch {
-      // Page 2 failure is non-fatal
-    }
-  }
-
-  const allRepos = pages.flat()
-  const recentRepos = allRepos.filter((repo) => !repo.fork).slice(0, 250)
-
-  // Bounded public events pagination (at most page 2, up to 200 events total)
-  const allEvents = [...events]
-  let collectionState = 'complete'
-  if (eventsFailed) {
-    collectionState = 'unavailable'
-  } else {
-    const ninetyDaysAgo = Date.now() - 90 * 86400000
-    if (events.length < 100) {
-      collectionState = 'complete'
-    } else {
-      const oldestP1 = events[events.length - 1]?.created_at
-      const oldestP1Time = oldestP1 ? new Date(oldestP1).getTime() : 0
-      if (!isNaN(oldestP1Time) && oldestP1Time <= ninetyDaysAgo) {
-        collectionState = 'complete'
-      } else {
-        let p2Success = false
-        try {
-          const { body: nextEvents } = await githubRest(
-            `/users/${encodeURIComponent(username)}/events/public?per_page=100&page=2`,
-            authToken
-          )
-          if (Array.isArray(nextEvents)) {
-            p2Success = true
-            allEvents.push(...nextEvents)
-            if (nextEvents.length < 100) {
-              collectionState = 'complete'
-            } else {
-              const oldestP2 = nextEvents[nextEvents.length - 1]?.created_at
-              const oldestP2Time = oldestP2 ? new Date(oldestP2).getTime() : 0
-              if (!isNaN(oldestP2Time) && oldestP2Time <= ninetyDaysAgo) {
-                collectionState = 'complete'
-              } else {
-                collectionState = 'limit_reached'
-              }
-            }
-          }
-        } catch {
-          // Page 2 failure is non-fatal
-        }
-        if (!p2Success) {
-          collectionState = 'incomplete'
-        }
-      }
+      paginationFailed = true
     }
   }
 
   return {
-    user,
-    repos: recentRepos,
-    events: eventsFailed ? [] : allEvents,
-    contributions: contributionsFromEvents(eventsFailed ? null : allEvents, { eventsUnavailable: eventsFailed, collectionState }),
-    estimated: true,
-    graphqlRate: null,
-    restRate: eventsRate?.remaining ?? reposRate?.remaining ?? userRate?.remaining ?? null,
-    publicModeFallback: true,
-    collectionState
+    user, ...events, retrievedRepos: repos.length, paginationFailed,
+    hasNextPage: repos.length === 200 && (user.public_repos == null || user.public_repos > repos.length),
+    repos: repos.filter(repo => !repo.fork && !repo.private),
+    estimated: true, graphqlRate: null,
+    restRate: reposRes.rate?.remaining ?? userRes.rate?.remaining ?? null
   }
 }
 
-async function fetchCommitTiming(username, repos, authToken) {
+async function fetchCommitTiming(username, repos, authToken, signal, now) {
   const candidates = repos
-    .filter((repo) => repo.name && !repo.fork)
-    .sort((a, b) => new Date(b.pushed_at || b.updated_at).getTime() - new Date(a.pushed_at || a.updated_at).getTime())
+    .filter(repo => repo.name && !repo.fork && !repo.archived && repo.daysSince !== null)
+    .sort((a, b) => timestamp(b.pushed_at) - timestamp(a.pushed_at))
     .slice(0, 3)
 
-  const timingPromise = Promise.all(candidates.map(async (repo) => {
+  const timingSignal = globalThis.AbortSignal.any([signal, globalThis.AbortSignal.timeout(3500)])
+  const results = await Promise.all(candidates.map(async (repo) => {
     try {
-      const { body } = await githubRest(`/repos/${encodeURIComponent(username)}/${encodeURIComponent(repo.name)}/commits?author=${encodeURIComponent(username)}&per_page=100`, authToken)
-      return Array.isArray(body) ? body : []
+      const { body } = await githubRest(`/repos/${encodeURIComponent(username)}/${encodeURIComponent(repo.name)}/commits?author=${encodeURIComponent(username)}&per_page=100`, authToken, { signal: timingSignal })
+      return Array.isArray(body) ? body.slice(0, 100) : null
     } catch {
-      // Timing is a secondary feature; one inaccessible repository should not fail the dashboard.
-      return []
+      return null
     }
   }))
-
-  const timeoutPromise = new Promise((resolve) => setTimeout(() => resolve([]), 3500))
-  const results = await Promise.race([timingPromise, timeoutPromise])
-  const commits = Array.isArray(results) ? results.flat() : []
-
-  const hours = Array.from({ length: 24 }, () => 0)
-  const weekdays = Array.from({ length: 7 }, () => 0)
-  for (const item of commits) {
-    const stamp = item?.commit?.author?.date
-    if (!stamp) continue
-    const d = new Date(stamp)
-    if (Number.isNaN(d.getTime())) continue
-    // GitHub returns UTC timestamps, so bucket in UTC rather than the server's local timezone.
-    hours[d.getUTCHours()] += 1
-    weekdays[d.getUTCDay()] += 1
-  }
-  return { commitsSampled: commits.length, hours, weekdays, timezone: 'UTC' }
+  return sampleTiming(results, now)
 }
 
 function flattenCalendar(calendar) {
@@ -701,9 +505,9 @@ function calculateStreaks(days, today) {
 
   const countByDate = new Map()
   for (const day of days) {
-    if (!day || typeof day.date !== 'string') continue
-    const date = day.date.slice(0, 10)
-    countByDate.set(date, (countByDate.get(date) || 0) + (Number(day.contributionCount) || 0))
+    if (!day || !validDate(day.date) || day.isObserved === false || !Number.isSafeInteger(day.contributionCount) || day.contributionCount < 0) continue
+    const date = day.date
+    countByDate.set(date, Math.max(countByDate.get(date) || 0, day.contributionCount))
   }
 
   if (countByDate.size === 0) {
@@ -771,44 +575,6 @@ function calculateStreaks(days, today) {
 }
 
 
-function aggregateLanguages(repos) {
-  const map = new Map()
-  for (const repo of repos) {
-    const edges = repo.languages?.edges
-    if (Array.isArray(edges) && edges.length) {
-      for (const edge of edges) {
-        const name = edge?.node?.name
-        const size = Number(edge?.size || 0)
-        if (!name || !size) continue
-        map.set(name, {
-          name,
-          size: (map.get(name)?.size || 0) + size,
-          color: edge.node.color || null
-        })
-      }
-    } else if (repo.language) {
-      const name = repo.language
-      map.set(name, {
-        name,
-        size: (map.get(name)?.size || 0) + 1,
-        color: null
-      })
-    } else if (repo.primaryLanguage?.name) {
-      const name = repo.primaryLanguage.name
-      map.set(name, {
-        name,
-        size: (map.get(name)?.size || 0) + 1,
-        color: repo.primaryLanguage.color || null
-      })
-    }
-  }
-  const total = [...map.values()].reduce((sum, item) => sum + item.size, 0) || 1
-  return [...map.values()]
-    .sort((a, b) => b.size - a.size)
-    .slice(0, 8)
-    .map((item) => ({ ...item, pct: Math.round((item.size / total) * 100) }))
-}
-
 function normalizeRepo(repo) {
   return {
     id: repo.id,
@@ -820,6 +586,7 @@ function normalizeRepo(repo) {
     stargazers_count: repo.stargazerCount ?? repo.stargazers_count ?? 0,
     forks_count: repo.forkCount ?? repo.forks_count ?? 0,
     open_issues_count: repo.issues?.totalCount ?? repo.open_issues_count ?? 0,
+    openIssueSource: repo.issues ? 'graphql' : 'rest',
     updated_at: repo.updatedAt || repo.updated_at,
     pushed_at: repo.pushedAt || repo.pushed_at,
     fork: repo.isFork ?? repo.fork ?? false,
@@ -828,71 +595,56 @@ function normalizeRepo(repo) {
   }
 }
 
-async function buildDashboard(username, authToken, includePrivate = false) {
+async function buildDashboard(username, authToken, subjectId = null, signal, now = new Date()) {
   const normalized = username.replace(/^@/, '').trim()
-  if (!isValidGitHubUsername(normalized)) {
+  if (!GITHUB_USERNAME_REGEX.test(normalized)) {
     const error = new Error('Invalid GitHub username.')
     error.status = 400
     throw error
   }
 
-  const requestedTier = includePrivate ? 'private' : (authToken ? 'verified' : 'estimated')
-  const key = cacheKey(normalized, requestedTier)
-  return cachedDashboard(key, async () => {
+  const produce = async (workSignal) => {
     let bundle = null
     if (authToken) {
       try {
-        bundle = await fetchGraphQLBundle(normalized, authToken)
+        bundle = await fetchGraphQLBundle(normalized, authToken, subjectId, workSignal, now)
       } catch (err) {
-        if (err.status === 404) throw err
-        bundle = null
+        if (workSignal.aborted || err.explicitThrottle || [401, 403, 404, 504].includes(err.status) ||
+            (err.status === 503 && !err.rate) || (subjectId && err.status === 429)) throw err
       }
     }
-    if (!bundle) bundle = await fetchPublicBundle(normalized, authToken)
+    // Fallback never uses a personal credential for a public projection.
+    const includePrivate = Boolean(subjectId && bundle)
     if (!bundle) {
-      const error = new Error(`GitHub user "${normalized}" was not found.`)
-      error.status = 404
-      throw error
+      if (subjectId) authToken = defaultToken
+      bundle = await fetchPublicBundle(normalized, authToken, workSignal)
+    }
+    if (!bundle) {
+      throw Object.assign(new Error('GitHub user was not found.'), { status: 404 })
     }
 
     const user = bundle.user
-    const repos = (bundle.repos || []).map(normalizeRepo).filter((repo) => !repo.fork)
-    const timing = await fetchCommitTiming(normalized, repos, authToken)
-    const days = flattenCalendar(bundle.contributions?.contributionCalendar)
-    const streaks = calculateStreaks(days)
-    const languages = aggregateLanguages(bundle.repos || [])
-
+    const repos = bundle.repos.map(normalizeRepo).filter(repo => !repo.fork)
+    const repoHealth = repos.map(repo => repositoryHealth(repo, now))
+    const timing = await fetchCommitTiming(normalized, repoHealth, authToken, workSignal, now)
     const isEstimated = Boolean(bundle.estimated)
-    const observationWindowDays = 365
-    const dataQuality = bundle.contributions?.dataQuality || {
-      observationWindowDays,
-      isEstimated,
-      isTruncated: false,
-      eventsUnavailable: false,
-      oldestEventDate: null,
-      eventCount: bundle.events?.length || 0,
-      observedDaysCount: days.length
-    }
-
-    const eventsUnavailable = Boolean(dataQuality.eventsUnavailable)
-    const activeDays = eventsUnavailable ? null : days.filter((day) => day.contributionCount > 0).length
-    const totalContrib = eventsUnavailable ? null : (bundle.contributions?.contributionCalendar?.totalContributions || 0)
-
-    const repoHealth = repos.map((repo) => {
-      const last = new Date(repo.pushed_at || repo.updated_at).getTime()
-      const daysSince = Math.max(0, Math.floor((Date.now() - last) / 86400000))
-      const status = repo.archived ? 'archived' : daysSince <= 30 ? 'active' : daysSince <= 90 ? 'watch' : 'stale'
-      const issueBase = repo.stargazers_count + repo.forks_count + 1
-      return {
-        ...repo,
-        status,
-        daysSince,
-        issueRatio: Number(((repo.open_issues_count / issueBase) * 100).toFixed(1))
-      }
-    })
+    const { languages, languageCoverage } = languageDistribution(bundle.repos.filter(repo => !repo.isFork && !repo.fork), isEstimated)
+    const feed = publicObservations(bundle.events, now, bundle.pageState)
+    const calendar = isEstimated ? feed : calendarObservations(bundle.contributions, now)
+    const { days, total: totalContrib, dataQuality } = calendar
+    const { observationWindowDays } = dataQuality
+    const observedDays = days.filter(day => day.isObserved)
+    const positiveDays = observedDays.filter(day => day.contributionCount > 0).length
+    const activeDays = positiveDays || (dataQuality.isTruncated ? null : 0)
+    const streaks = calculateStreaks(observedDays, now)
+    const currentStreak = dataQuality.isTruncated ? null : streaks.current
+    const longestStreak = dataQuality.isTruncated ? null : streaks.longest
+    const engagement = feed.engagement
+    dataQuality.eventCount = feed.events.length
+    dataQuality.publicEventsUnavailable = feed.dataQuality.eventsUnavailable
 
     const rawRestricted = bundle.contributions?.restrictedContributionsCount
-    const hasRestrictedCount = typeof rawRestricted === 'number'
+    const hasRestrictedCount = Number.isSafeInteger(rawRestricted) && rawRestricted >= 0
     const privateContributionCount = includePrivate && hasRestrictedCount ? rawRestricted : 0
 
     let privateContributionsStatus = 'unavailable'
@@ -904,23 +656,18 @@ async function buildDashboard(username, authToken, includePrivate = false) {
       }
     }
 
-    // M-03 Multidimensional Intelligence Construction
-    const now = new Date()
-    const endUtc = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate(), 0, 0, 0, 0))
-    const startUtc90 = new Date(endUtc.getTime() - 90 * 86400000)
-    const startUtc365 = new Date(endUtc.getTime() - 365 * 86400000)
-
-    const totalOwnedPublicRepos = user.public_repos || 0
+    const totalOwnedPublicRepos = user.public_repos ?? null
+    const retrievalCap = isEstimated ? 200 : 300
     const observedNonForkRepos = repos.length
-    const totalEligibleNonForkRepos = bundle.totalRepoCount != null ? bundle.totalRepoCount : (totalOwnedPublicRepos <= observedNonForkRepos ? observedNonForkRepos : null)
-    const isRepoCoverageComplete = totalEligibleNonForkRepos != null && totalEligibleNonForkRepos <= observedNonForkRepos
-
+    const expected = isEstimated ? totalOwnedPublicRepos : bundle.totalRepoCount
+    const isComplete = !bundle.paginationFailed && !bundle.hasNextPage &&
+      (expected == null ? bundle.retrievedRepos < retrievalCap : expected === bundle.retrievedRepos)
     const repositoryCoverage = {
-      totalOwnedPublicRepos,
-      observedNonForkRepos,
-      totalEligibleNonForkRepos,
-      isComplete: isRepoCoverageComplete,
-      retrievalCap: 250
+      source: isEstimated ? 'rest' : 'graphql',
+      totalOwnedPublicRepos, observedNonForkRepos,
+      totalEligibleNonForkRepos: isEstimated ? (isComplete ? observedNonForkRepos : null) : bundle.totalRepoCount ?? null,
+      retrievedRepos: bundle.retrievedRepos, retrievalCap, isComplete,
+      isTruncated: !isComplete, paginationFailed: bundle.paginationFailed
     }
 
     const archivedRepos = repos.filter((r) => r.archived)
@@ -930,26 +677,11 @@ async function buildDashboard(username, authToken, includePrivate = false) {
     const nonArchivedRepoStarsCount = nonArchivedRepos.reduce((sum, r) => sum + (r.stargazers_count || 0), 0)
     const totalStargazersCount = archivedRepoStarsCount + nonArchivedRepoStarsCount
     const forksCount = repos.reduce((sum, r) => sum + (r.forks_count || 0), 0)
-    const followersCount = user.followers || 0
+    const followersCount = user.followers
 
-    let activeCount = 0
-    let inactiveCount = 0
-    let unknownCount = 0
-
-    for (const repo of nonArchivedRepos) {
-      if (!repo.pushed_at) {
-        unknownCount += 1
-      } else {
-        const pushTime = new Date(repo.pushed_at).getTime()
-        if (isNaN(pushTime)) {
-          unknownCount += 1
-        } else if (pushTime >= startUtc90.getTime() && pushTime < endUtc.getTime()) {
-          activeCount += 1
-        } else {
-          inactiveCount += 1
-        }
-      }
-    }
+    const activeCount = repoHealth.filter(repo => repo.status === 'active' || repo.status === 'watch').length
+    const inactiveCount = repoHealth.filter(repo => repo.status === 'stale').length
+    const unknownCount = repoHealth.filter(repo => repo.status === 'unknown').length
 
     const adoption = {
       snapshotType: 'current_point_in_time',
@@ -962,169 +694,42 @@ async function buildDashboard(username, authToken, includePrivate = false) {
 
     const reach = {
       snapshotType: 'current_point_in_time',
-      followersCount: { state: followersCount > 0 ? 'observed' : 'zero', value: followersCount }
+      followersCount: metric(followersCount)
     }
 
     const maintenance = {
       repositoryCoverage,
-      observationWindowStart: startUtc90.toISOString(),
-      observationWindowEnd: endUtc.toISOString(),
-      observationWindowDays: 90,
+      observationWindowStart: utcWindow(now, 91).observationWindowStart,
+      observationWindowEnd: now.toISOString(),
+      observationWindowDays: 91,
+      maxPushAgeDays: 90,
       activeCount: { state: activeCount > 0 ? 'observed' : 'zero', value: activeCount },
       inactiveCount: { state: inactiveCount > 0 ? 'observed' : 'zero', value: inactiveCount },
       archivedCount: { state: archivedCount > 0 ? 'observed' : 'zero', value: archivedCount },
       unknownCount: { state: unknownCount > 0 ? 'observed' : 'zero', value: unknownCount }
     }
 
-    let activity = null
-    let engagement = null
-
-    if (!isEstimated) {
-      activity = {
-        source: 'graphql_calendar',
-        observationWindowStart: startUtc365.toISOString(),
-        observationWindowEnd: endUtc.toISOString(),
-        observationWindowDays: 365,
-        recordedContributionDaysCount: {
-          state: (activeDays || 0) > 0 ? 'observed' : 'zero',
-          value: activeDays || 0,
-          observationWindowStart: startUtc365.toISOString(),
-          observationWindowEnd: endUtc.toISOString()
-        },
-        contributionCurrentStreakDays: {
-          state: (streaks.current || 0) > 0 ? 'observed' : 'zero',
-          value: streaks.current || 0
-        },
-        contributionLongestStreakDays: {
-          state: (streaks.longest || 0) > 0 ? 'observed' : 'zero',
-          value: streaks.longest || 0
-        },
-        totalRecordedContributions: {
-          state: (totalContrib || 0) > 0 ? 'observed' : 'zero',
-          value: totalContrib || 0
-        },
-        privateContributionsCount: includePrivate
-          ? (hasRestrictedCount && rawRestricted > 0
-              ? { state: 'observed', value: rawRestricted }
-              : { state: 'ambiguous_zero', value: 0, note: 'Zero or hidden by private contributions profile setting' })
-          : { state: 'unavailable', value: null, note: 'Private contributions unobserved without OAuth authorization' }
-      }
-
-      const prs = bundle.contributions?.totalPullRequestContributions || 0
-      const reviews = bundle.contributions?.totalPullRequestReviewContributions || 0
-      const issues = bundle.contributions?.totalIssueContributions || 0
-      engagement = {
-        source: 'rest_event_stream',
-        observationWindowStart: startUtc90.toISOString(),
-        observationWindowEnd: endUtc.toISOString(),
-        observationWindowDays: 90,
-        collectionState: 'complete',
-        retrievedEventsCount: (bundle.events || []).length,
-        pullRequestEventActionsCount: { state: prs > 0 ? 'observed' : 'zero', value: prs },
-        pullRequestReviewEventActionsCount: { state: reviews > 0 ? 'observed' : 'zero', value: reviews },
-        issueEventActionsCount: { state: issues > 0 ? 'observed' : 'zero', value: issues },
-        issueCommentEventActionsCount: { state: 'zero', value: 0 }
-      }
-    } else {
-      const restCollectionState = bundle.collectionState || dataQuality.collectionState || (eventsUnavailable ? 'unavailable' : (dataQuality.isTruncated ? 'limit_reached' : 'complete'))
-      const allEvents = bundle.events || []
-
-      if (restCollectionState === 'unavailable') {
-        activity = {
-          source: 'rest_event_stream',
-          observationWindowStart: startUtc90.toISOString(),
-          observationWindowEnd: endUtc.toISOString(),
-          observationWindowDays: 90,
-          collectionState: 'unavailable',
-          retrievedEventsCount: 0,
-          observedPublicEventDaysCount: { state: 'unavailable', value: null, note: 'Public events telemetry unavailable' },
-          observedPublicEventDateStreakDays: { state: 'unavailable', value: null, note: 'Public events telemetry unavailable' },
-          totalObservedPublicEvents: { state: 'unavailable', value: null, note: 'Public events telemetry unavailable' }
-        }
-        engagement = {
-          source: 'rest_event_stream',
-          observationWindowStart: startUtc90.toISOString(),
-          observationWindowEnd: endUtc.toISOString(),
-          observationWindowDays: 90,
-          collectionState: 'unavailable',
-          retrievedEventsCount: 0,
-          pullRequestEventActionsCount: { state: 'unavailable', value: null, note: 'Telemetry unavailable' },
-          pullRequestReviewEventActionsCount: { state: 'unavailable', value: null, note: 'Telemetry unavailable' },
-          issueEventActionsCount: { state: 'unavailable', value: null, note: 'Telemetry unavailable' },
-          issueCommentEventActionsCount: { state: 'unavailable', value: null, note: 'Telemetry unavailable' }
-        }
-      } else if (restCollectionState === 'limit_reached' || restCollectionState === 'incomplete') {
-        const isLimit = restCollectionState === 'limit_reached'
-        const note = isLimit
-          ? 'Activity reached 200-event retrieval limit (observed lower bound)'
-          : 'Event collection was interrupted mid-stream'
-
-        activity = {
-          source: 'rest_event_stream',
-          observationWindowStart: startUtc90.toISOString(),
-          observationWindowEnd: endUtc.toISOString(),
-          observationWindowDays: 90,
-          collectionState: restCollectionState,
-          retrievedEventsCount: allEvents.length,
-          observedPublicEventDaysCount: { state: 'partial', value: activeDays || 0, isLowerBound: true, note },
-          observedPublicEventDateStreakDays: { state: 'partial', value: streaks.longest || 0, isLowerBound: true, note },
-          totalObservedPublicEvents: { state: 'partial', value: allEvents.length, isLowerBound: true, note }
-        }
-
-        const prEvents = allEvents.filter((e) => e.type === 'PullRequestEvent').length
-        const reviewEvents = allEvents.filter((e) => e.type === 'PullRequestReviewEvent').length
-        const issueEvents = allEvents.filter((e) => e.type === 'IssuesEvent').length
-        const commentEvents = allEvents.filter((e) => e.type === 'IssueCommentEvent').length
-
-        engagement = {
-          source: 'rest_event_stream',
-          observationWindowStart: startUtc90.toISOString(),
-          observationWindowEnd: endUtc.toISOString(),
-          observationWindowDays: 90,
-          collectionState: restCollectionState,
-          retrievedEventsCount: allEvents.length,
-          pullRequestEventActionsCount: { state: 'partial', value: prEvents, isLowerBound: true, note },
-          pullRequestReviewEventActionsCount: { state: 'partial', value: reviewEvents, isLowerBound: true, note },
-          issueEventActionsCount: { state: 'partial', value: issueEvents, isLowerBound: true, note },
-          issueCommentEventActionsCount: { state: 'partial', value: commentEvents, isLowerBound: true, note }
-        }
-      } else {
-        // complete
-        activity = {
-          source: 'rest_event_stream',
-          observationWindowStart: startUtc90.toISOString(),
-          observationWindowEnd: endUtc.toISOString(),
-          observationWindowDays: 90,
-          collectionState: 'complete',
-          retrievedEventsCount: allEvents.length,
-          observedPublicEventDaysCount: { state: (activeDays || 0) > 0 ? 'observed' : 'zero', value: activeDays || 0 },
-          observedPublicEventDateStreakDays: { state: (streaks.longest || 0) > 0 ? 'observed' : 'zero', value: streaks.longest || 0 },
-          totalObservedPublicEvents: { state: allEvents.length > 0 ? 'observed' : 'zero', value: allEvents.length }
-        }
-
-        const prEvents = allEvents.filter((e) => e.type === 'PullRequestEvent').length
-        const reviewEvents = allEvents.filter((e) => e.type === 'PullRequestReviewEvent').length
-        const issueEvents = allEvents.filter((e) => e.type === 'IssuesEvent').length
-        const commentEvents = allEvents.filter((e) => e.type === 'IssueCommentEvent').length
-
-        engagement = {
-          source: 'rest_event_stream',
-          observationWindowStart: startUtc90.toISOString(),
-          observationWindowEnd: endUtc.toISOString(),
-          observationWindowDays: 90,
-          collectionState: 'complete',
-          retrievedEventsCount: allEvents.length,
-          pullRequestEventActionsCount: { state: prEvents > 0 ? 'observed' : 'zero', value: prEvents },
-          pullRequestReviewEventActionsCount: { state: reviewEvents > 0 ? 'observed' : 'zero', value: reviewEvents },
-          issueEventActionsCount: { state: issueEvents > 0 ? 'observed' : 'zero', value: issueEvents },
-          issueCommentEventActionsCount: { state: commentEvents > 0 ? 'observed' : 'zero', value: commentEvents }
-        }
-      }
+    const activity = isEstimated ? feed.activity : {
+      source: 'graphql_calendar',
+      ...utcWindow(now, CALENDAR_DAYS),
+      recordedContributionDaysCount: metric(activeDays, dataQuality.collectionState),
+      contributionCurrentStreakDays: metric(currentStreak),
+      contributionLongestStreakDays: metric(longestStreak),
+      totalRecordedContributions: metric(totalContrib),
+      pullRequestContributions: metric(bundle.contributions.totalPullRequestContributions),
+      reviewContributions: metric(bundle.contributions.totalPullRequestReviewContributions),
+      issueContributions: metric(bundle.contributions.totalIssueContributions),
+      commitContributions: metric(bundle.contributions.totalCommitContributions),
+      privateContributionsCount: includePrivate
+        ? (hasRestrictedCount && rawRestricted > 0
+            ? { state: 'observed', value: rawRestricted }
+            : { state: 'ambiguous_zero', value: 0, note: 'Zero or hidden by private contributions profile setting' })
+        : { state: 'unavailable', value: null, note: 'Private contributions unobserved without OAuth authorization' }
     }
 
     const intelligence = {
       schemaVersion: '3.2.0',
-      collectedAt: new Date().toISOString(),
+      collectedAt: now.toISOString(),
       activity,
       adoption,
       reach,
@@ -1137,18 +742,21 @@ async function buildDashboard(username, authToken, includePrivate = false) {
     return {
       user,
       repos: repoHealth,
-      events: bundle.events || [],
+      events: feed.events.map(event => ({
+        id: event.id, type: event.type, created_at: event.created_at,
+        repo: event.repo ? { name: event.repo.name } : undefined
+      })),
       contributions: {
         days,
         total: totalContrib,
         activeDays,
-        currentStreak: eventsUnavailable ? 0 : streaks.current,
-        longestStreak: eventsUnavailable ? 0 : streaks.longest,
+        currentStreak, longestStreak,
         privateContributionCount
       },
       dataQuality,
       observationWindowDays,
       languages,
+      languageCoverage,
       timing,
       intelligence,
       authenticated: Boolean(authToken),
@@ -1163,11 +771,11 @@ async function buildDashboard(username, authToken, includePrivate = false) {
         restRemaining: bundle.restRate ?? null
       }
     }
-  }, (result) => {
-    if (includePrivate) return cacheKey(normalized, 'private')
-    if (result.estimated) return cacheKey(normalized, 'estimated')
-    return cacheKey(normalized, 'verified')
-  })
+  }
+  // Private representations never enter the shared cache or the in-flight registry.
+  if (subjectId) return produce(signal)
+  const key = cacheKey(normalized, authToken ? 'verified' : 'estimated')
+  return cachedDashboard(key, produce, result => cacheKey(normalized, result.estimated ? 'estimated' : 'verified'), signal)
 }
 
 /** Parses the granted scope string returned by GitHub into an array of lowercase scopes. */
@@ -1179,33 +787,97 @@ function parseGrantedScopes(scopeHeader) {
     .filter(Boolean)
 }
 
+function validGithubUser(user) {
+  return Number.isSafeInteger(user?.id) && user.id > 0 &&
+    typeof user.login === 'string' && GITHUB_USERNAME_REGEX.test(user.login)
+}
+
+function hasGithubIdentity(session) {
+  return !session?.googleUser && validGithubUser(session?.githubUser) &&
+    (validToken(session.githubAccessToken) ||
+      (session.githubAccessToken === undefined && session.hasPrivateContributionsScope === false &&
+        Array.isArray(session.githubScopes) && session.githubScopes.length === 0)) &&
+    (session.githubTokenExpiresAt === undefined || session.githubTokenExpiresAt > Date.now()) &&
+    (session.authExpiresAt === undefined || session.authExpiresAt > Date.now())
+}
+
+function hasGoogleIdentity(session) {
+  const user = session?.googleUser
+  return !session?.githubUser && !session?.githubAccessToken &&
+    typeof user?.id === 'string' && Boolean(user.id.trim()) &&
+    typeof user.login === 'string' && Boolean(user.login.trim()) &&
+    (session.authExpiresAt === undefined || session.authExpiresAt > Date.now())
+}
+
 function isSelfUser(req, username) {
-  return Boolean(req.session?.githubUser?.login && req.session.githubUser.login.toLowerCase() === username.toLowerCase())
+  const user = req.session?.githubUser
+  return typeof user?.login === 'string' && typeof username === 'string' &&
+    user.login.toLowerCase() === username.toLowerCase()
 }
 
 function userCanSeePrivate(req, username) {
-  if (!isSelfUser(req, username)) return false
-  // Explicitly disallow private contribution analytics if the session lacks the read:user scope
-  if (req.session?.hasPrivateContributionsScope === false) return false
-  return true
+  const session = req.session
+  return hasGithubIdentity(session) && isSelfUser(req, username) &&
+    session.hasPrivateContributionsScope === true &&
+    Array.isArray(session.githubScopes) && session.githubScopes.includes('read:user') &&
+    session.githubScopes.every(scope => scope === 'read:user')
 }
 
-/**
- * Returns the appropriate GitHub access token.
- * Security enforcement: The user's OAuth access token is ONLY used when querying
- * that specific user's own profile. For any other user, the server's defaultToken
- * is used to prevent cross-user data leakage and rate limit draining.
- */
 function sessionToken(req, targetUsername = null) {
-  if (targetUsername && isSelfUser(req, targetUsername)) {
-    return req.session?.githubAccessToken || defaultToken
-  }
-  return defaultToken
+  return hasGithubIdentity(req.session) && req.session.githubAccessToken && isSelfUser(req, targetUsername)
+    ? req.session.githubAccessToken : defaultToken
 }
 
-/** Returns true if the request carries a recognised authenticated session (GitHub or Google). */
 function isAuthenticated(req) {
-  return Boolean(req.session?.githubUser || req.session?.googleUser)
+  return hasGithubIdentity(req.session) || hasGoogleIdentity(req.session)
+}
+
+function expiredGithubIdentity() {
+  return Object.assign(new Error('GITHUB_IDENTITY_EXPIRED'), { status: 401, identityExpired: true })
+}
+
+function destroySession(req, res) {
+  if (req.session.oauthBrowser) {
+    const now = Date.now()
+    pruneTransactions(now)
+    if (currentFlows.size < 4096 || currentFlows.has(req.session.oauthBrowser)) {
+      currentFlows.set(req.session.oauthBrowser, { state: null, expires: now + oauthTtl * 1000 })
+    }
+  }
+  req.session.destroy()
+  const cookies = res.getHeader('Set-Cookie')
+  const list = Array.isArray(cookies) ? cookies : [cookies]
+  res.setHeader('Set-Cookie', list.map(cookie => cookie.startsWith('session=;')
+    ? cookie.replace(/Max-Age=0/i, 'Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT')
+    : cookie))
+}
+
+function rejectExpiredIdentity(req, res) {
+  destroySession(req, res)
+  clearOAuthCookie(res)
+  return res.status(401).json({
+    error: 'GitHub authentication expired. Please sign in again.', authError: true, sessionExpired: true
+  })
+}
+
+// Revalidate the credential before every self read, including summary and comparison.
+async function dashboardForRequest(req, username, signal = req.workSignal, now = new Date()) {
+  if (!userCanSeePrivate(req, username)) return buildDashboard(username, defaultToken, null, signal, now)
+  const token = sessionToken(req, username)
+  const user = req.session.githubUser
+  try {
+    const { body, scopes } = await githubRest('/user', token, { signal })
+    if (!validGithubUser(body) || body.id !== user.id || body.login.toLowerCase() !== username.toLowerCase() ||
+        !scopes.includes('read:user') || scopes.some(scope => scope !== 'read:user')) {
+      throw expiredGithubIdentity()
+    }
+    return await buildDashboard(username, token, user.id, signal, now)
+  } catch (error) {
+    if (error.status === 401 || (error.status === 403 && error.rate?.remaining !== '0')) {
+      throw expiredGithubIdentity()
+    }
+    throw error
+  }
 }
 
 app.get('/api/health', (_req, res) => {
@@ -1220,238 +892,96 @@ app.get('/api/health', (_req, res) => {
 })
 
 app.get('/api/me', (req, res) => {
-  res.set('Cache-Control', 'no-store')
-  // Prefer GitHub identity (has login = GitHub username). Fall back to Google identity.
-  const user = req.session?.githubUser || req.session?.googleUser || null
-  const provider = user
-    ? (req.session?.githubUser ? 'github' : 'google')
-    : null
-  const hasPrivateContributionsScope = req.session?.githubUser
-    ? (req.session.hasPrivateContributionsScope !== false)
-    : false
-  res.json({ user, provider, hasPrivateContributionsScope })
+  const provider = hasGithubIdentity(req.session) ? 'github' : hasGoogleIdentity(req.session) ? 'google' : null
+  const active = provider === 'github' ? req.session.githubUser : provider === 'google' ? req.session.googleUser : null
+  const user = active ? { id: active.id, login: active.login, name: active.name, avatar_url: active.avatar_url } : null
+  if (provider === 'google') user.email = active.email
+  const hasPrivateContributionsScope = provider === 'github' && userCanSeePrivate(req, user.login)
+  const expiresAt = user ? Math.min(req.session.authExpiresAt ?? Infinity, req.session.githubTokenExpiresAt ?? Infinity) : undefined
+  res.json({ user, provider, hasPrivateContributionsScope, expiresAt: Number.isFinite(expiresAt) ? expiresAt : undefined })
 })
 
 app.get('/api/search-history', (_req, res) => {
   res.json({ enabled: false })
 })
-const GUEST_SEARCH_LIMIT = 3
-const FALLBACK_PROFILE = 'cgupta21'
-
-/**
- * Evaluates guest search quota status for one or more requested usernames.
- *
- * Architectural Note on Guest Quota & Stateless Concurrency:
- * Arsenic enforces guest search quota using encrypted, stateless client cookies (iron-session)
- * without a persistent database or distributed cache (e.g. Redis).
- * This acts as a UX onboarding gate to encourage GitHub/Google sign-in.
- * In a serverless multi-instance deployment (e.g. Vercel), concurrent requests from the same
- * unauthenticated client may read the same cookie snapshot before session writes settle.
- * Robust, race-proof rate-limiting across distributed serverless instances would require
- * external shared infrastructure.
- */
-function getGuestQuotaStatus(req, usernames) {
-  if (isAuthenticated(req)) {
-    return { allowed: true, neededProfiles: [], used: 0, remaining: null }
-  }
-
-  const searched = Array.isArray(req.session?.searchedProfiles) ? [...req.session.searchedProfiles] : []
-  const used = Math.max(searched.length, Number(req.session?.guestSearches || 0))
-  const remaining = Math.max(0, GUEST_SEARCH_LIMIT - used)
-
-  // Find unique, unexempt profiles that have not been searched yet
-  const neededProfiles = []
-  for (const raw of usernames) {
-    if (!raw) continue
-    const lower = String(raw).replace(/^@/, '').trim().toLowerCase()
-    if (lower !== FALLBACK_PROFILE.toLowerCase() && !searched.includes(lower) && !neededProfiles.includes(lower)) {
-      neededProfiles.push(lower)
-    }
-  }
-
-  const allowed = neededProfiles.length <= remaining
-  return {
-    allowed,
-    neededProfiles,
-    used,
-    remaining,
-    error: allowed ? null : "You've used your 3 free searches. Sign in with GitHub to continue."
-  }
+function cleanUsername(value) {
+  if (typeof value !== 'string') return null
+  const name = value.replace(/^@/, '').trim()
+  return GITHUB_USERNAME_REGEX.test(name) ? name : null
 }
 
-async function recordGuestSearches(req, neededProfiles) {
-  if (isAuthenticated(req) || !req.session || !neededProfiles || neededProfiles.length === 0) return
-  const searched = Array.isArray(req.session.searchedProfiles) ? [...req.session.searchedProfiles] : []
-  let modified = false
-  for (const p of neededProfiles) {
-    const lower = String(p).replace(/^@/, '').trim().toLowerCase()
-    if (lower !== FALLBACK_PROFILE.toLowerCase() && !searched.includes(lower)) {
-      searched.push(lower)
-      modified = true
+function profileRoute(load, preflight = false) {
+  return async (req, res) => {
+    const body = req.body ?? {}
+    if (Array.isArray(body) || Object.keys(body).some(field => !preflight || field !== 'username')) {
+      return res.status(400).json({ error: 'Invalid request body.' })
     }
-  }
-  if (modified) {
-    req.session.searchedProfiles = searched
-    req.session.guestSearches = searched.length
-    await req.session.save()
-  }
-}
-
-app.post('/api/search/consume', verifySameOriginOrAllowed, async (req, res) => {
-  res.set('Cache-Control', 'no-store')
-
-  // Logged-in users (GitHub or Google) have unlimited searches.
-  if (isAuthenticated(req)) {
-    return res.json({
-      allowed: true,
-      authenticated: true,
-      searchesRemaining: null,
-      remaining: null
-    })
-  }
-
-  let requestedUser = null
-  if (req.body?.username) {
-    const rawUser = String(req.body.username).replace(/^@/, '').trim()
-    if (!isValidGitHubUsername(rawUser)) {
-      return res.status(400).json({ error: 'Invalid GitHub username.' })
-    }
-    requestedUser = rawUser.toLowerCase()
-  }
-  const searched = Array.isArray(req.session?.searchedProfiles) ? [...req.session.searchedProfiles] : []
-  const used = Math.max(searched.length, Number(req.session?.guestSearches || 0))
-
-  // If a specific username was passed, check if it's already searched or is the showcase profile
-  if (requestedUser) {
-    const isRepeated = searched.includes(requestedUser) || requestedUser === FALLBACK_PROFILE.toLowerCase()
-    if (isRepeated) {
-      return res.json({
-        allowed: true,
-        authenticated: false,
-        searchesRemaining: Math.max(0, GUEST_SEARCH_LIMIT - used),
-        remaining: Math.max(0, GUEST_SEARCH_LIMIT - used)
-      })
-    }
-  }
-
-  if (used >= GUEST_SEARCH_LIMIT) {
-    return res.status(401).json({
-      allowed: false,
-      authenticated: false,
-      searchesRemaining: 0,
-      remaining: 0,
-      loginRequired: true,
-      requiresLogin: true,
-      error: "You've used your 3 free searches. Sign in with GitHub to continue."
-    })
-  }
-
-  // If a specific username was passed, we verify it is allowed (searched < 3).
-  // The search allowance is only consumed when the dashboard data is successfully retrieved.
-  // This guarantees that if the subsequent dashboard request fails (404, 403, 429, 500, network error)
-  // or if the user disconnects before dashboard load, their free search is NOT lost or desynchronized.
-  if (requestedUser) {
-    return res.json({
-      allowed: true,
-      authenticated: false,
-      searchesRemaining: Math.max(0, GUEST_SEARCH_LIMIT - used),
-      remaining: Math.max(0, GUEST_SEARCH_LIMIT - used)
-    })
-  }
-
-  // If no username was passed (generic consume endpoint caller), consume 1 credit
-  const nextUsed = used + 1
-  req.session.guestSearches = nextUsed
-  await req.session.save()
-
-  return res.json({
-    allowed: true,
-    authenticated: false,
-    searchesRemaining: GUEST_SEARCH_LIMIT - nextUsed,
-    remaining: GUEST_SEARCH_LIMIT - nextUsed
-  })
-})
-
-app.get('/api/dashboard/:username', async (req, res) => {
-  const username = req.params.username.replace(/^@/, '').trim()
-  if (!isValidGitHubUsername(username)) {
-    return res.status(400).json({ error: 'Invalid GitHub username.' })
-  }
-  const lowerUser = username.toLowerCase()
-  const privateScope = userCanSeePrivate(req, username)
-  const token = sessionToken(req, username)
-
-  // Enforce guest search limit on the backend
-  const quota = getGuestQuotaStatus(req, [lowerUser])
-  if (!quota.allowed) {
-    return res.status(401).json({
-      error: quota.error,
-      loginRequired: true,
-      authError: true
-    })
-  }
-
-  const recordGuestSearch = async () => {
-    await recordGuestSearches(req, quota.neededProfiles)
-  }
-
-  try {
+    const names = Object.values(preflight ? body : req.params).map(cleanUsername)
+    if (names.includes(null)) return res.status(400).json({ error: 'Invalid GitHub username.' })
     try {
-      const data = await buildDashboard(username, token, privateScope)
-      await recordGuestSearch()
+      const data = await withGuestQuota(req, names, remaining => load(req, names, remaining), {
+        authenticated: isAuthenticated(req), preflight: preflight && names.length > 0
+      })
+      req.workSignal.throwIfAborted()
       return res.json(data)
-    } catch (error) {
-      if (error.status === 401) {
-        // Invalidate stale token
-        req.session.githubAccessToken = null
-        if (!privateScope) {
-          // Retry with server token for public data
-          const fallbackData = await buildDashboard(username, defaultToken, privateScope)
-          await recordGuestSearch()
-          return res.json(fallbackData)
-        }
-        return res.status(401).json({ error: 'GitHub authentication expired. Please sign in again.', authError: true })
+    } catch (caught) {
+      if (res.destroyed) return
+      const error = req.workSignal.aborted ? req.workSignal.reason : caught
+      if (error.identityExpired) return rejectExpiredIdentity(req, res)
+      if (error.guestLimit) {
+        return res.status(401).json({
+          error: error.message, loginRequired: true, authError: true,
+          allowed: false, authenticated: false, searchesRemaining: 0, remaining: 0, requiresLogin: true
+        })
       }
-      // Existing error handling below will be applied after this block
-      throw error
+      if (error.status === 404) return res.status(404).json({ error: 'GitHub user not found.' })
+      if (error.status === 429) {
+        const { reset, retryAfter } = error.rate || {}
+        if (retryAfter) res.set('Retry-After', retryAfter)
+        return res.status(429).json({
+          error: error.daily ? 'The daily summary limit has been reached. Please try again tomorrow.'
+            : 'GitHub is rate-limiting requests. Please wait and try again.',
+          rateLimit: true, secondary: Boolean(error.secondary), reset: reset ?? null, retryAfter: retryAfter ?? null
+        })
+      }
+      if (error.status === 504 || error.name === 'TimeoutError') {
+        return res.status(504).json({ error: 'GitHub took too long to respond. Please try again.', timeout: true })
+      }
+      if (error.status === 503 && !error.rate) {
+        return res.set('Retry-After', '1').status(503).json({ error: 'Service busy. Please try again shortly.' })
+      }
+      return res.status(502).json({ error: 'Could not reach GitHub right now. Please try again.' })
     }
-  } catch (error) {
-    if (error.status === 400) {
-      return res.status(400).json({ error: error.message || 'Invalid GitHub username.' })
-    }
-    if (error.status === 404 || error.message?.includes('was not found') || error.message?.includes('Could not resolve to a User')) {
-      return res.status(404).json({ error: `GitHub user "${username}" was not found.` })
-    }
-
-    const remaining = error.rate?.remaining
-    const reset = error.rate?.reset
-    const retryAfter = error.rate?.retryAfter
-    if (error.status === 429 || (error.status === 403 && remaining === '0')) {
-      return res.status(429).json({
-        error: error.status === 429
-          ? 'GitHub temporarily throttled this integration. Please wait before trying again.'
-          : `GitHub API rate limit reached. Try again after ${reset ? new Date(Number(reset) * 1000).toLocaleTimeString() : 'the reset time'}.`,
-        rateLimit: true,
-        secondary: error.status === 429 || Boolean(retryAfter),
-        reset: reset || null,
-        retryAfter: retryAfter || null
-      })
-    }
-    if (error.status === 504) {
-      return res.status(504).json({
-        error: error.message || 'GitHub took too long to respond. Please try again.',
-        timeout: true
-      })
-    }
-    console.error('Dashboard error:', error)
-    return res.status(502).json({ error: error.message || 'Could not reach GitHub right now. Please try again.' })
   }
+}
+
+function only(method) {
+  return (req, res, next) => {
+    if (req.method === method) return next()
+    return res.set('Allow', method).status(405).json({ error: 'Method not allowed.' })
+  }
+}
+
+const dashboardPath = '/api/dashboard/:username'
+const comparisonPath = '/api/compare/:left/:right'
+const summaryPath = '/api/summary/:username'
+const consumePath = '/api/search/consume'
+app.all([dashboardPath, comparisonPath], only('GET'))
+app.all([summaryPath, consumePath], only('POST'))
+app.all('/api/meta/:username', (req, res, next) => {
+  if (['GET', 'HEAD'].includes(req.method)) return next()
+  return res.set('Allow', 'GET, HEAD').status(405).json({ error: 'Method not allowed.' })
 })
+
+app.post(consumePath, profileRoute((_req, _names, remaining) => ({
+  allowed: true, authenticated: remaining === null, searchesRemaining: remaining, remaining
+}), true))
+
+app.get(dashboardPath, profileRoute((req, [username]) => dashboardForRequest(req, username)))
 
 app.get('/api/meta/:username', (req, res) => {
-  const rawUser = req.params.username || ''
-  const username = decodeURIComponent(String(rawUser)).replace(/^@/, '').trim()
-  if (!isValidGitHubUsername(username)) {
+  const username = cleanUsername(req.params.username)
+  if (!username) {
     res.setHeader('Content-Type', 'text/plain; charset=utf-8')
     res.setHeader('X-Content-Type-Options', 'nosniff')
     res.setHeader('X-Frame-Options', 'SAMEORIGIN')
@@ -1513,82 +1043,49 @@ app.get('/api/meta/:username', (req, res) => {
   return res.status(200).send(html)
 })
 
-app.get('/api/compare/:left/:right', async (req, res) => {
-  const left = req.params.left.replace(/^@/, '').trim()
-  const right = req.params.right.replace(/^@/, '').trim()
-  if (!isValidGitHubUsername(left) || !isValidGitHubUsername(right)) {
-    return res.status(400).json({ error: 'Invalid GitHub username.' })
-  }
-
-  // Enforce guest search limit on comparison (accounting for both developers)
-  const quota = getGuestQuotaStatus(req, [left, right])
-  if (!quota.allowed) {
-    return res.status(401).json({
-      error: quota.error,
-      loginRequired: true,
-      authError: true
-    })
-  }
-
+app.get(comparisonPath, profileRoute(async (req, [left, right]) => {
+  const controller = new AbortController()
+  const signal = globalThis.AbortSignal.any([req.workSignal, controller.signal])
   try {
+    const now = new Date()
     const [leftData, rightData] = await Promise.all([
-      buildDashboard(left, sessionToken(req, left), userCanSeePrivate(req, left)),
-      buildDashboard(right, sessionToken(req, right), userCanSeePrivate(req, right))
+      dashboardForRequest(req, left, signal, now),
+      dashboardForRequest(req, right, signal, now)
     ])
-    await recordGuestSearches(req, quota.neededProfiles)
-    return res.json({ left: leftData, right: rightData })
-  } catch (error) {
-    if (error.status === 400) return res.status(400).json({ error: error.message || 'Invalid GitHub username.' })
-    if (error.status === 401) {
-      // Invalidate stale token and inform client
-      req.session.githubAccessToken = null
-      return res.status(401).json({ error: 'GitHub authentication expired. Please sign in again.', authError: true })
-    }
-    if (error.status === 404) return res.status(404).json({ error: error.message })
-    if (error.status === 429 || error.rate?.remaining === '0') return res.status(429).json({ error: 'GitHub is rate-limiting the comparison. Please wait and try again.', rateLimit: true })
-    console.error('Compare error:', error)
-    return res.status(502).json({ error: error.message || 'Could not compare those profiles.' })
+    return { left: leftData, right: rightData }
+  } finally {
+    controller.abort()
   }
-})
+}))
 
-app.post('/api/summary/:username', summaryLimiter, verifySameOriginOrAllowed, async (req, res) => {
-  const username = req.params.username.replace(/^@/, '').trim()
-  if (!isValidGitHubUsername(username)) {
-    return res.status(400).json({ error: 'Invalid GitHub username.' })
-  }
+app.post(summaryPath, summaryLimiter, profileRoute(async (req, [username]) => {
   const isPrivate = userCanSeePrivate(req, username)
-  const token = sessionToken(req, username)
-  const initialTier = isPrivate ? 'private' : (token ? 'verified' : 'estimated')
-  const summaryKey = cacheKey(username, initialTier)
-  const cachedSummary = summaryCache.get(summaryKey)
-  if (cachedSummary && cachedSummary.expires > Date.now()) {
-    return res.json({ summary: cachedSummary.summary, model: 'deterministic-rules', cached: true })
-  }
+  const key = cacheKey(username, defaultToken ? 'verified' : 'estimated')
+  const cached = isPrivate ? null : summaryCache.get(key)
+  if (cached) return { summary: cached.summary, model: 'deterministic-rules', cached: true }
 
-  const today = new Date().toISOString().slice(0, 10)
-  if (today !== summaryDay) { summaryDay = today; summaryCount = 0 }
-  if (summaryCount >= SUMMARY_DAILY_CAP) {
-    return res.status(429).json({ error: 'The daily summary limit has been reached. Please try again tomorrow.' })
-  }
-
-  try {
-    const data = await buildDashboard(username, token, isPrivate)
-    const text = generateDeveloperSummary(data)
-    summaryCount += 1
-    const actualTier = data.privateContributions ? 'private' : (data.estimated ? 'estimated' : 'verified')
-    const storeSummaryKey = cacheKey(username, actualTier)
-    setSummaryCache(storeSummaryKey, text)
-    return res.json({ summary: text, model: 'deterministic-rules', cached: false })
-  } catch (error) {
-    if (error.status === 401) {
-      // Invalidate stale token, fallback to server token for public data
-      req.session.githubAccessToken = null
-      return res.status(401).json({ error: 'GitHub authentication expired. Please sign in again.', authError: true })
+  const generate = async signal => {
+    const day = new Date().toISOString().slice(0, 10)
+    if (daily.day !== day) daily = { day, count: 0 }
+    const budget = daily
+    if (budget.count >= SUMMARY_DAILY_CAP) throw Object.assign(new Error('Daily limit.'), { status: 429, daily: true })
+    budget.count++
+    try {
+      const data = await dashboardForRequest(req, username, signal)
+      signal.throwIfAborted()
+      const summary = generateDeveloperSummary(data)
+      if (!isPrivate) setSummaryCache(cacheKey(username, data.estimated ? 'estimated' : 'verified'), summary)
+      return {
+        summary, model: 'deterministic-rules', cached: false,
+        ...(data.privateContributions ? { privateSubjectId: data.user.id } : {})
+      }
+    } catch (error) {
+      budget.count--
+      throw error
     }
-    console.error('Deterministic summary error:', error)
-    return res.status(error.status === 429 ? 429 : 502).json({ error: error.message || 'The developer summary could not be generated right now.' })
   }
-})
+  return isPrivate ? generate(req.workSignal) : sharedWork(summaryInflight, key, generate, req.workSignal)
+}))
 
 /** Shared helper: safely append a Set-Cookie header. */
 function appendSetCookie(res, cookieStr) {
@@ -1609,7 +1106,7 @@ function setOAuthStateCookie(res, signedState) {
     `oauth_state=${signedState}`,
     'HttpOnly',
     'Path=/',
-    'Max-Age=600',
+    `Max-Age=${oauthTtl}`,
     `SameSite=${sameSiteValue}`,
     sessionOptions.cookieOptions.secure ? 'Secure' : ''
   ].filter(Boolean)
@@ -1626,17 +1123,13 @@ function resolveOAuthCallbackUri(req, provider) {
 
   // In local development:
   // If explicitly configured with a local URL (e.g. 127.0.0.1 or localhost), honor it
-  if (envUrl && (envUrl.includes('127.0.0.1') || envUrl.includes('localhost'))) {
+  if (envUrl && /^https?:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?\//.test(envUrl)) {
     return envUrl
   }
 
   // If pointing to production while running locally, warn and use local host
   if (envUrl && (envUrl.includes('vercel.app') || envUrl.startsWith('https://'))) {
-    try {
-      console.warn(`[OAuth Warning] ${provider.toUpperCase()}_CALLBACK_URL is set to production (${new URL(envUrl).host}) while running locally. Using local callback URI to keep OAuth flow on local machine.`)
-    } catch {
-      // ignore URL parsing error
-    }
+    console.warn('OAUTH_DEVELOPMENT_CALLBACK_OVERRIDE', provider)
   }
 
   // Derive local host from Vite proxy or direct Express request
@@ -1646,12 +1139,22 @@ function resolveOAuthCallbackUri(req, provider) {
     host = host.replace('localhost', '127.0.0.1')
   }
   const proto = req?.headers?.['x-forwarded-proto'] || (req?.protocol === 'https' ? 'https' : 'http')
+  if (!/^(localhost|127\.0\.0\.1)(:\d+)?$/.test(host) || !['http', 'https'].includes(proto)) {
+    throw new Error('INVALID_DEVELOPMENT_CALLBACK')
+  }
   return `${proto}://${host}/auth/${provider}/callback`
 }
 
 /** Shared helper: resolve the trusted frontend origin for redirects. */
 function resolveFrontendOrigin(req) {
-  const reqOrigin = req?.get?.('origin') || (req?.get?.('referer') ? new URL(req.get('referer')).origin : null)
+  let reqOrigin = req?.get?.('origin')
+  if (!reqOrigin && req?.get?.('referer')) {
+    try {
+      reqOrigin = new URL(req.get('referer')).origin
+    } catch {
+      reqOrigin = null
+    }
+  }
   if (reqOrigin && clientOrigins.includes(reqOrigin)) {
     return reqOrigin.replace(/\/+$/, '')
   }
@@ -1665,302 +1168,267 @@ function resolvePostLoginRedirect(req, fallbackPath = '/dashboard') {
   return `${origin}${path}`
 }
 
-/** Shared helper: persist signed OAuth state to cookie and session. */
-async function persistOAuthState(req, res, state, redirectUri = null, frontendOrigin = null) {
-  const signature = crypto.createHmac('sha256', sessionSecret).update(state).digest('hex')
-  const signedState = `${state}.${signature}`
-  if (req.session) {
-    req.session.oauthState = signedState
-    if (redirectUri) {
-      req.session.oauthRedirectUri = redirectUri
-    }
-    if (frontendOrigin) {
-      req.session.oauthFrontendOrigin = frontendOrigin
-    }
-    try {
-      await req.session.save()
-    } catch (err) {
-      console.warn('Failed to save oauthState into session:', err)
-    }
-  }
-  setOAuthStateCookie(res, signedState)
-  return signedState
+const oauthTtl = 600
+const transactionOptions = { password: sessionSecret, ttl: oauthTtl }
+// One-use protection within this process. Providers enforce single-use codes across instances.
+const consumedStates = new Map()
+const currentFlows = new Map()
+
+function pruneTransactions(now) {
+  for (const [key, until] of consumedStates) if (until <= now) consumedStates.delete(key)
+  for (const [key, entry] of currentFlows) if (entry.expires <= now) currentFlows.delete(key)
 }
 
-/** Shared helper: read + clear + verify the oauth_state from cookie and/or session. Returns {ok, state, frontendOrigin} or {ok:false}. */
-async function consumeOAuthState(req, res, returnedState) {
-  const cookieHeader = req.headers?.cookie || ''
-  const match = cookieHeader.match(/(?:^|;\s*)oauth_state=([^;]+)/)
-  const cookieSignedState = match ? decodeURIComponent(match[1]) : ''
-  const sessionSignedState = req.session?.oauthState || ''
+function clearOAuthCookie(res) {
+  const { secure, sameSite } = sessionOptions.cookieOptions
+  const expired = 'oauth_state=; Path=/; HttpOnly; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT'
+  appendSetCookie(res, expired + '; SameSite=' + (sameSite === 'lax' ? 'Lax' : 'None') + (secure ? '; Secure' : ''))
+}
 
-  if (isDebugMode) {
-    console.log(`[OAuth Diagnostic] consumeOAuthState: hasCookieState=${!!cookieSignedState}, hasSessionState=${!!sessionSignedState}, hasReturnedState=${!!returnedState}`)
+async function persistOAuthState(req, res, state, provider, redirectUri, frontendOrigin) {
+  const now = Date.now()
+  pruneTransactions(now)
+  const browser = req.session.oauthBrowser || crypto.randomUUID()
+  const transaction = {
+    state, provider, redirectUri, frontendOrigin, browser, issuedAt: now,
+    verifier: crypto.randomBytes(32).toString('base64url'),
+    nonce: crypto.randomBytes(24).toString('hex')
   }
+  const sealed = await sealData(transaction, transactionOptions)
+  if (currentFlows.size >= 4096 && !currentFlows.has(browser)) throw busy()
+  currentFlows.set(browser, { state, expires: now + oauthTtl * 1000 })
+  req.session.oauthBrowser = browser
+  req.session.oauthState = sealed
+  await req.session.save()
+  setOAuthStateCookie(res, sealed)
+  return transaction
+}
 
-  // Clear the cookie immediately (valid or not)
-  const sameSiteValue = sessionOptions.cookieOptions.sameSite === 'none' ? 'None' : 'Lax'
-  const clearParts = [
-    'oauth_state=',
-    'HttpOnly',
-    'Path=/',
-    'Max-Age=0',
-    'Expires=Thu, 01 Jan 1970 00:00:00 GMT',
-    `SameSite=${sameSiteValue}`,
-    sessionOptions.cookieOptions.secure ? 'Secure' : ''
-  ].filter(Boolean)
-  appendSetCookie(res, clearParts.join('; '))
+async function consumeOAuthState(req, res, returnedState, provider) {
+  const cookie = req.headers?.cookie?.match(/(?:^|;\s*)oauth_state=([^;]*)/)
+  const mirror = req.session?.oauthState
+  if (typeof returnedState !== 'string' || !/^[a-f0-9]{48}$/.test(returnedState)) return { ok: false }
+  if (cookie && mirror && cookie[1] !== mirror) return { ok: false }
+  const seal = cookie ? cookie[1] : mirror
+  if (!seal || typeof seal !== 'string' || seal.length > 4096) return { ok: false }
 
-  // Clear session state immediately, preserving saved frontendOrigin for redirect
-  let savedFrontendOrigin = null
-  if (req.session?.oauthState || req.session?.oauthRedirectUri || req.session?.oauthFrontendOrigin) {
-    savedFrontendOrigin = req.session.oauthFrontendOrigin || null
+  let flow
+  try {
+    flow = await unsealData(seal, transactionOptions)
+  } catch {
+    return { ok: false }
+  }
+  const now = Date.now()
+  const expires = flow.issuedAt + oauthTtl * 1000
+  if (flow.state !== returnedState || flow.provider !== provider ||
+      !Number.isSafeInteger(flow.issuedAt) || flow.issuedAt > now || expires <= now ||
+      !flow.browser || !flow.verifier || !flow.nonce ||
+      (req.session?.oauthBrowser && req.session.oauthBrowser !== flow.browser)) {
+    return { ok: false }
+  }
+  pruneTransactions(now)
+  const latest = currentFlows.get(flow.browser)
+  if (consumedStates.size >= 4096 || consumedStates.has(returnedState) || (latest && latest.state !== returnedState)) return { ok: false }
+  consumedStates.set(returnedState, expires)
+  clearOAuthCookie(res)
+  if (mirror) {
     delete req.session.oauthState
-    delete req.session.oauthRedirectUri
-    delete req.session.oauthFrontendOrigin
+    await req.session.save()
+  }
+  return { ...flow, ok: true }
+}
+
+function oauthConfig(provider) {
+  const github = provider === 'github'
+  return {
+    name: github ? 'GitHub' : 'Google',
+    clientId: github ? process.env.GITHUB_CLIENT_ID : process.env.GOOGLE_CLIENT_ID,
+    clientSecret: github ? process.env.GITHUB_CLIENT_SECRET : process.env.GOOGLE_CLIENT_SECRET
+  }
+}
+
+async function beginOAuth(req, res, provider) {
+  const { name, clientId, clientSecret } = oauthConfig(provider)
+  if (!clientId || !clientSecret) return res.status(501).send(name + ' OAuth is not configured.')
+  try {
+    const redirectUri = resolveOAuthCallbackUri(req, provider)
+    const frontendOrigin = resolveFrontendOrigin(req)
+    const state = crypto.randomBytes(24).toString('hex')
+    const flow = await persistOAuthState(req, res, state, provider, redirectUri, frontendOrigin)
+    const challenge = crypto.createHash('sha256').update(flow.verifier).digest('base64url')
+    const params = new URLSearchParams({
+      client_id: clientId, redirect_uri: redirectUri, state,
+      code_challenge: challenge, code_challenge_method: 'S256'
+    })
+    if (provider === 'github') {
+      const github = { scope: 'read:user' }
+      params.set('scope', github.scope)
+      return res.redirect('https://github.com/login/oauth/authorize?' + params)
+    }
+    params.set('scope', 'openid email profile')
+    params.set('response_type', 'code')
+    params.set('nonce', flow.nonce)
+    params.set('access_type', 'online')
+    params.set('prompt', 'select_account')
+    return res.redirect('https://accounts.google.com/o/oauth2/v2/auth?' + params)
+  } catch (error) {
+    if (error.status === 503) return res.set('Retry-After', '1').status(503).send('Sign-in temporarily busy.')
+    console.error('OAUTH_INITIATION_FAILED')
+    return res.status(502).send(name + ' sign-in failed.')
+  }
+}
+
+async function oauthJson(url, options) {
+  const { body } = await requestJson(url, options).catch(() => {
+    throw new Error('OAUTH_RESPONSE_REJECTED')
+  })
+  if (!body || typeof body !== 'object' || Array.isArray(body) || body.error) {
+    throw new Error('OAUTH_RESPONSE_INVALID')
+  }
+  return body
+}
+
+function validToken(value) {
+  return typeof value === 'string' && /^[A-Za-z0-9._~+/-]+=*$/.test(value) && value.length <= 2048
+}
+
+function avatar(value, host) {
+  if (typeof value !== 'string' || !value) return '/assets/arsenic-mark.svg'
+  const url = new URL(value)
+  if (url.origin !== 'https://' + host || url.username || url.password) throw new Error('INVALID_AVATAR')
+  return url.href
+}
+
+async function githubIdentity(params) {
+  const token = await oauthJson('https://github.com/login/oauth/access_token', {
+    method: 'POST', headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+    body: JSON.stringify(params)
+  })
+  if (!validToken(token.access_token) ||
+      (token.token_type !== undefined && String(token.token_type).toLowerCase() !== 'bearer') ||
+      (token.scope !== undefined && typeof token.scope !== 'string')) throw new Error('INVALID_GITHUB_TOKEN')
+  const scopes = parseGrantedScopes(token.scope)
+  if (scopes.some(scope => scope !== 'read:user' && scope !== 'public_repo') ||
+      (scopes.includes('read:user') && scopes.includes('public_repo'))) {
+    throw new Error('UNEXPECTED_GITHUB_SCOPE')
+  }
+  const user = await oauthJson('https://api.github.com/user', { headers: headersFor(token.access_token) })
+  if (!validGithubUser(user) || (user.name != null && typeof user.name !== 'string') ||
+      (user.avatar_url != null && typeof user.avatar_url !== 'string')) throw new Error('INVALID_GITHUB_PROFILE')
+  const identity = {
+    githubUser: {
+      id: user.id, login: user.login, name: user.name || null,
+      avatar_url: avatar(user.avatar_url, 'avatars.githubusercontent.com')
+    },
+    hasPrivateContributionsScope: scopes.includes('read:user'),
+    githubScopes: scopes.includes('read:user') ? scopes : []
+  }
+  // A limited login may identify the user, but only a read:user grant retains a token.
+  if (identity.hasPrivateContributionsScope) identity.githubAccessToken = token.access_token
+  if (token.expires_in !== undefined) {
+    const expiresAt = Date.now() + token.expires_in * 1000
+    if (!Number.isSafeInteger(token.expires_in) || token.expires_in <= 0 || !Number.isSafeInteger(expiresAt)) {
+      throw new Error('INVALID_TOKEN_EXPIRY')
+    }
+    if (identity.hasPrivateContributionsScope) identity.githubTokenExpiresAt = expiresAt
+  }
+  return identity
+}
+
+let googleJWKS
+async function googleIdentity(params, nonce) {
+  const token = await oauthJson('https://oauth2.googleapis.com/token', {
+    method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({ ...params, grant_type: 'authorization_code' }).toString()
+  })
+  if (typeof token.id_token !== 'string' || !token.id_token) throw new Error('GOOGLE_TOKEN_MISSING')
+  googleJWKS ??= createRemoteJWKSet(new URL('https://www.googleapis.com/oauth2/v3/certs'), {
+    timeoutDuration: GITHUB_REQUEST_TIMEOUT_MS
+  })
+  const { payload } = await jwtVerify(token.id_token, googleJWKS, {
+    issuer: ['https://accounts.google.com', 'accounts.google.com'],
+    audience: params.client_id, algorithms: ['RS256'], requiredClaims: ['exp', 'iat', 'sub', 'nonce'],
+    maxTokenAge: '10m'
+  })
+  if (typeof payload.sub !== 'string' || !payload.sub.trim() || payload.sub.length > 255 ||
+      payload.nonce !== nonce || (payload.azp !== undefined && payload.azp !== params.client_id) ||
+      (Array.isArray(payload.aud) && payload.aud.length > 1 && payload.azp !== params.client_id)) {
+    throw new Error('GOOGLE_CLAIMS_INVALID')
+  }
+  const email = typeof payload.email === 'string' && payload.email_verified !== false ? payload.email : null
+  return {
+    googleUser: {
+      id: payload.sub, email, login: email || 'google:' + payload.sub,
+      name: typeof payload.name === 'string' ? payload.name : email?.split('@')[0] || 'Google User',
+      avatar_url: avatar(payload.picture, 'lh3.googleusercontent.com')
+    }
+  }
+}
+
+async function finishOAuth(req, res, provider) {
+  const { name, clientId, clientSecret } = oauthConfig(provider)
+  const { code, state, error } = req.query
+  try {
+    const flow = await consumeOAuthState(req, res, state, provider)
+    if (!flow.ok || flow.redirectUri !== resolveOAuthCallbackUri(req, provider)) {
+      return res.status(400).send('Invalid OAuth state.')
+    }
+    if (error === 'access_denied' && code === undefined) {
+      return res.redirect(flow.frontendOrigin + '/register?auth_error=' + provider + '_denied')
+    }
+    if (error !== undefined || typeof code !== 'string' || !code.trim() || code.length > 2048 || !/^[!-~]+$/.test(code)) {
+      return res.status(400).send('Missing authorization code.')
+    }
+    if (!clientId || !clientSecret) return res.status(501).send(name + ' OAuth is not configured.')
+    const params = {
+      code, client_id: clientId, client_secret: clientSecret,
+      redirect_uri: flow.redirectUri, code_verifier: flow.verifier
+    }
+    const identity = provider === 'github' ? await githubIdentity(params) : await googleIdentity(params, flow.nonce)
+    const latest = currentFlows.get(flow.browser)
+    if (latest && latest.state !== state) {
+      // The browser has moved on. Do not overwrite the newer flow or identity.
+      res.removeHeader('Set-Cookie')
+      return res.status(400).send('Invalid OAuth state.')
+    }
+    if (Date.now() >= flow.issuedAt + oauthTtl * 1000) return res.status(400).send('Invalid OAuth state.')
+
+    // Build the complete identity first. A failed save must leave only the prior identity.
+    const prior = { ...req.session }
+    for (const key of Object.keys(req.session)) delete req.session[key]
+    Object.assign(req.session, identity, {
+      authExpiresAt: Date.now() + sessionOptions.ttl * 1000,
+      oauthBrowser: flow.browser
+    })
     try {
       await req.session.save()
-    } catch (err) {
-      console.warn('Failed to clear oauthState from session:', err)
-    }
-  }
-
-  if (!returnedState || typeof returnedState !== 'string') return { ok: false, frontendOrigin: savedFrontendOrigin }
-
-  const candidates = [cookieSignedState, sessionSignedState].filter(Boolean)
-  if (candidates.length === 0) return { ok: false, frontendOrigin: savedFrontendOrigin }
-
-  for (const candidate of candidates) {
-    const dotIndex = candidate.indexOf('.')
-    if (dotIndex === -1) {
-      continue
-    }
-    const originalState = candidate.substring(0, dotIndex)
-    const signature = candidate.substring(dotIndex + 1)
-    const expectedSig = crypto.createHmac('sha256', sessionSecret).update(originalState).digest('hex')
-
-    if (returnedState !== originalState) continue
-
-    const sigBuf = Buffer.from(signature, 'hex')
-    const expBuf = Buffer.from(expectedSig, 'hex')
-    if (sigBuf.length === expBuf.length && crypto.timingSafeEqual(sigBuf, expBuf)) {
-      return { ok: true, state: originalState, frontendOrigin: savedFrontendOrigin }
-    }
-  }
-
-  return { ok: false, frontendOrigin: savedFrontendOrigin }
-}
-
-app.get('/auth/github', async (req, res) => {
-  const clientId = process.env.GITHUB_CLIENT_ID
-  if (!clientId) return res.status(501).send('GitHub OAuth is not configured.')
-  const state = crypto.randomBytes(24).toString('hex')
-  const redirectUri = resolveOAuthCallbackUri(req, 'github')
-  const frontendOrigin = resolveFrontendOrigin(req)
-  await persistOAuthState(req, res, state, redirectUri, frontendOrigin)
-  if (isDebugMode) {
-    try {
-      console.log(`[OAuth Diagnostic] /auth/github: hasClientId=${!!clientId}, isProd=${isProd}, redirectHost=${new URL(redirectUri).host}`)
     } catch {
-      console.log(`[OAuth Diagnostic] /auth/github: hasClientId=${!!clientId}, isProd=${isProd}, redirectUriSet=${!!redirectUri}`)
+      for (const key of Object.keys(req.session)) delete req.session[key]
+      Object.assign(req.session, prior)
+      throw new Error('SESSION_SAVE_FAILED')
     }
-  }
-  const params = new URLSearchParams({
-    client_id: clientId,
-    redirect_uri: redirectUri,
-    scope: 'read:user',
-    state
-  })
-  res.redirect(`https://github.com/login/oauth/authorize?${params.toString()}`)
-})
-
-app.get('/auth/github/callback', async (req, res) => {
-  const { code, state } = req.query
-  const verification = await consumeOAuthState(req, res, state)
-  if (isDebugMode) {
-    console.log(`[OAuth Diagnostic] /auth/github/callback: hasCode=${!!code}, hasState=${!!state}, hasCookie=${!!req.headers?.cookie}, hasSession=${!!req.session}, stateValid=${verification.ok}`)
-  }
-  if (!verification.ok) return res.status(400).send('Invalid OAuth state.')
-
-  try {
-    const redirectUri = req.session?.oauthRedirectUri || resolveOAuthCallbackUri(req, 'github')
-    const tokenResponse = await fetch('https://github.com/login/oauth/access_token', {
-      method: 'POST',
-      headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        client_id: process.env.GITHUB_CLIENT_ID,
-        client_secret: process.env.GITHUB_CLIENT_SECRET,
-        code,
-        redirect_uri: redirectUri
-      })
-    })
-    const tokenBody = await tokenResponse.json()
-    if (!tokenBody.access_token) return res.status(502).send(tokenBody.error_description || 'GitHub OAuth failed.')
-
-    const grantedScopes = parseGrantedScopes(tokenBody.scope)
-    const hasPrivateContributionsScope = grantedScopes.includes('read:user')
-
-    const userResponse = await fetch('https://api.github.com/user', { headers: headersFor(tokenBody.access_token) })
-    const user = await userResponse.json()
-    req.session.githubAccessToken = tokenBody.access_token
-    req.session.githubUser = { login: user.login, name: user.name, avatar_url: user.avatar_url }
-    req.session.hasPrivateContributionsScope = hasPrivateContributionsScope
-    req.session.githubScopes = grantedScopes
-    await req.session.save()
-    if (isDebugMode) {
-      console.log(`[OAuth Diagnostic] /auth/github/callback: user=${user.login}, hasPrivateScope=${hasPrivateContributionsScope}, scopeCount=${grantedScopes.length}`)
-    }
-    const targetOrigin = verification.frontendOrigin || resolveFrontendOrigin(req)
-    res.redirect(`${targetOrigin}/dashboard`)
-  } catch (error) {
-    console.error('GitHub OAuth callback error:', error)
-    res.status(502).send('GitHub sign-in failed.')
-  }
-})
-
-// ---------------------------------------------------------------------------
-// Google OAuth routes
-// ---------------------------------------------------------------------------
-
-// Lazily initialise the JWKS fetcher so the module can load even when Google
-// credentials are not configured (e.g. during CI test runs).
-let googleJWKS = null
-function getGoogleJWKS() {
-  if (!googleJWKS) {
-    googleJWKS = createRemoteJWKSet(new URL('https://www.googleapis.com/oauth2/v3/certs'))
-  }
-  return googleJWKS
-}
-
-app.get('/auth/google', async (req, res) => {
-  const clientId = process.env.GOOGLE_CLIENT_ID
-  if (!clientId) return res.status(501).send('Google OAuth is not configured.')
-  const state = crypto.randomBytes(24).toString('hex')
-  const redirectUri = resolveOAuthCallbackUri(req, 'google')
-  const frontendOrigin = resolveFrontendOrigin(req)
-  await persistOAuthState(req, res, state, redirectUri, frontendOrigin)
-  if (isDebugMode) {
-    try {
-      console.log(`[OAuth Diagnostic] /auth/google: hasClientId=${!!clientId}, isProd=${isProd}, redirectHost=${new URL(redirectUri).host}`)
-    } catch {
-      console.log(`[OAuth Diagnostic] /auth/google: hasClientId=${!!clientId}, isProd=${isProd}, redirectUriSet=${!!redirectUri}`)
-    }
-  }
-  const params = new URLSearchParams({
-    client_id: clientId,
-    redirect_uri: redirectUri,
-    response_type: 'code',
-    scope: 'openid email profile',
-    state,
-    access_type: 'online',
-    prompt: 'select_account'
-  })
-  res.redirect(`https://accounts.google.com/o/oauth2/v2/auth?${params.toString()}`)
-})
-
-app.get('/auth/google/callback', async (req, res) => {
-  const { code, state, error: oauthError } = req.query
-  const frontendOrigin = req.session?.oauthFrontendOrigin || resolveFrontendOrigin(req)
-
-  // Google may return an error (e.g. user denied consent)
-  if (oauthError) {
-    console.warn('Google OAuth error from provider:', oauthError)
-    return res.redirect(`${frontendOrigin}/register?auth_error=google_denied`)
-  }
-
-  const verification = await consumeOAuthState(req, res, state)
-  if (isDebugMode) {
-    console.log(`[OAuth Diagnostic] /auth/google/callback: hasCode=${!!code}, hasState=${!!state}, hasCookie=${!!req.headers?.cookie}, hasSession=${!!req.session}, stateValid=${verification.ok}`)
-  }
-  if (!verification.ok) return res.status(400).send('Invalid OAuth state.')
-
-  if (!code || typeof code !== 'string') {
-    return res.status(400).send('Missing authorization code.')
-  }
-
-  if (!process.env.GOOGLE_CLIENT_ID || !process.env.GOOGLE_CLIENT_SECRET) {
-    return res.status(501).send('Google OAuth is not configured.')
-  }
-
-  try {
-    const redirectUri = req.session?.oauthRedirectUri || resolveOAuthCallbackUri(req, 'google')
-
-    // Exchange authorisation code for tokens
-    const tokenResponse = await fetch('https://oauth2.googleapis.com/token', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-      body: new URLSearchParams({
-        code,
-        client_id: process.env.GOOGLE_CLIENT_ID,
-        client_secret: process.env.GOOGLE_CLIENT_SECRET,
-        redirect_uri: redirectUri,
-        grant_type: 'authorization_code'
-      }).toString()
-    })
-    const tokenBody = await tokenResponse.json()
-    if (!tokenBody.id_token) {
-      console.error('Google token exchange failed:', tokenBody.error)
+    return res.redirect(flow.frontendOrigin + '/dashboard')
+  } catch (err) {
+    console.error('OAUTH_CALLBACK_FAILED', provider)
+    if (provider === 'google' && ['GOOGLE_TOKEN_MISSING', 'OAUTH_RESPONSE_REJECTED'].includes(err.message)) {
       return res.status(502).send('Google OAuth token exchange failed.')
     }
-
-    // Verify the ID token: signature, issuer, audience, expiry, subject
-    const { payload } = await jwtVerify(tokenBody.id_token, getGoogleJWKS(), {
-      issuer: ['https://accounts.google.com', 'accounts.google.com'],
-      audience: process.env.GOOGLE_CLIENT_ID,
-      algorithms: ['RS256']
-    })
-
-    if (!payload.sub) return res.status(502).send('Google ID token missing subject.')
-
-    // Store only verified identity — never trust unverified profile data from a body
-    req.session.googleUser = {
-      id: payload.sub,
-      name: typeof payload.name === 'string' ? payload.name : (payload.email ? String(payload.email).split('@')[0] : 'Google User'),
-      email: typeof payload.email === 'string' ? payload.email : null,
-      avatar_url: typeof payload.picture === 'string' && payload.picture ? payload.picture : '/assets/arsenic-mark.svg',
-      // Expose a stable display handle: prefer email prefix, fallback to sub
-      login: typeof payload.email === 'string'
-        ? payload.email
-        : `google:${payload.sub}`
-    }
-    // Do not overwrite an existing GitHub session unnecessarily
-    await req.session.save()
-    const targetOrigin = verification.frontendOrigin || frontendOrigin
-    res.redirect(`${targetOrigin}/dashboard`)
-  } catch (error) {
-    console.error('Google OAuth callback error:', error)
-    res.status(502).send('Google sign-in failed.')
+    return res.status(502).send(name + ' sign-in failed.')
   }
-})
+}
 
-app.post(['/auth/logout', '/api/auth/logout'], verifySameOriginOrAllowed, async (req, res) => {
-  if (isDebugMode) {
-    console.log(`[LOGOUT DIAGNOSTICS] ${req.method} ${req.url}`)
-    console.log(`[LOGOUT DIAGNOSTICS] req.session exists: ${!!req.session}`)
-    console.log(`[LOGOUT DIAGNOSTICS] req.session.destroy exists: ${!!(req.session && req.session.destroy)}`)
-  }
+for (const provider of ['github', 'google']) {
+  app.get('/auth/' + provider, (req, res) => beginOAuth(req, res, provider))
+  app.get('/auth/' + provider + '/callback', (req, res) => finishOAuth(req, res, provider))
+}
+
+app.post(['/auth/logout', '/api/auth/logout'], verifySameOriginOrAllowed, (req, res) => {
   try {
-    if (req.session && req.session.destroy) {
-      await req.session.destroy()
-      if (isDebugMode) console.log('[LOGOUT DIAGNOSTICS] req.session.destroy() succeeded')
-    } else {
-      if (isDebugMode) console.log('[LOGOUT DIAGNOSTICS] req.session or destroy() missing, proceeding to clear cookie anyway')
-    }
-    // iron-session's destroy() clears the session data but does NOT expire the browser cookie.
-    // We must explicitly overwrite the cookie with Max-Age=0 and expired date so the browser removes it.
-    // Use the exact same cookie name and attributes as sessionOptions so the browser matches it.
-    const sameSiteValue = sessionOptions.cookieOptions.sameSite === 'none' ? 'None' : 'Lax'
-    const clearCookieParts = [
-      `${sessionOptions.cookieName}=; Path=/; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Max-Age=0`,
-      'HttpOnly',
-      `SameSite=${sameSiteValue}`,
-      sessionOptions.cookieOptions.secure ? 'Secure' : ''
-    ].filter(Boolean)
-    res.setHeader('Set-Cookie', clearCookieParts.join('; '))
-    res.set('Cache-Control', 'no-store')
+    destroySession(req, res)
+    clearOAuthCookie(res)
     res.json({ ok: true })
-  } catch (error) {
-    console.error('[LOGOUT DIAGNOSTICS] Logout error:', error)
+  } catch {
+    console.error('LOGOUT_FAILED')
     res.status(500).json({ ok: false, error: 'Logout failed.' })
   }
 })
@@ -1989,10 +1457,12 @@ function escapeHtml(value) {
 // frontend is served by Vercel and this Express app is exposed as a function.
 if (process.env.VERCEL !== '1') {
   app.use(express.static(distPath))
-  app.get('*', (req, res, next) => {
+  // Match the raw path so malformed profile escapes reach the SPA recovery view.
+  app.use((req, res, next) => {
+    if (req.method !== 'GET' && req.method !== 'HEAD') return next()
     if (req.path.startsWith('/api/') || req.path.startsWith('/auth/')) return next()
     if (!spaIndexTemplate) return next()
-    const match = req.path.match(/^\/u\/([^/]+)/)
+    const match = req.path.match(/^\/u\/([^/]+)\/*$/)
     if (match) {
       let rawUser = ''
       try {
@@ -2028,8 +1498,11 @@ if (process.env.VERCEL !== '1') {
 }
 
 app.use((err, _req, res, _next) => {
-  console.error('Unhandled server error:', err)
-  if (err.message?.includes('CORS')) return res.status(403).json({ error: err.message })
+  if (res.headersSent) return _next(err)
+  if (err.message === 'Origin not allowed by CORS') return res.status(403).json({ error: 'Origin not allowed by CORS' })
+  if (err.status === 413) return res.status(413).json({ error: 'Request body too large.' })
+  if (err.status === 415) return res.status(415).json({ error: 'Unsupported request encoding.' })
+  if (err instanceof URIError || err.status === 400) return res.status(400).json({ error: 'Malformed request.' })
   res.status(500).json({ error: 'Unexpected server error.' })
 })
 

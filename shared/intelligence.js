@@ -137,7 +137,8 @@ export function assertTelemetryIntegrity(profile) {
     }
     if (
       intelligence.activity.observationWindowStart !== intelligence.engagement?.observationWindowStart ||
-      intelligence.activity.observationWindowEnd !== intelligence.engagement?.observationWindowEnd
+      intelligence.activity.observationWindowEnd !== intelligence.engagement?.observationWindowEnd ||
+      intelligence.activity.observationWindowDays !== intelligence.engagement?.observationWindowDays
     ) {
       throw new TelemetryIntegrityError(
         'Contradictory observation window timestamps between REST activity and engagement',
@@ -270,7 +271,7 @@ export const METRIC_REGISTRY = new Map([
     }
   ],
 
-  // ─── 5. REST Activity (90d Window, REST Required, Complete State Required) ───
+  // ─── 5. REST Activity (30d Window, REST Required, Complete State Required) ───
   [
     'rest_observed_public_event_days',
     {
@@ -304,7 +305,7 @@ export const METRIC_REGISTRY = new Map([
     }
   ],
 
-  // ─── 6. REST Engagement (90d Window, REST Required, Complete State Required) ───
+  // ─── 6. REST Engagement (30d Window, REST Required, Complete State Required) ───
   [
     'rest_pr_event_actions',
     {
@@ -336,7 +337,7 @@ export const METRIC_REGISTRY = new Map([
     {
       key: 'rest_issue_event_actions',
       scope: 'window',
-      requiredSource: 'rest_event_stream',
+      requiredrce: 'rest_event_stream',
       requiresWindowParity: true,
       requiredCollectionState: 'complete',
       requiresCompleteRepoCoverage: false,
@@ -391,44 +392,37 @@ export function compareMetric(profileA, profileB, metricKey) {
     }
   }
 
-  // 4. Source constraint check
-  if (rule.requiredSource) {
-    if (intelA.activity?.source !== rule.requiredSource || intelB.activity?.source !== rule.requiredSource) {
-      return {
-        metricKey: rule.key,
-        eligible: false,
-        winner: null,
-        reason: `Metric requires both profiles to use source '${rule.requiredSource}'`
-      }
+  if (rule.requiredSource === 'graphql_calendar' && Boolean(profileA.privateContributions) !== Boolean(profileB.privateContributions)) {
+    return { metricKey: rule.key, eligible: false, winner: null, reason: 'Contribution visibility differs' }
+  }
+
+  // Engagement has its own source and time span, even when the calendar is GraphQL.
+  const engagement = rule.key.startsWith('rest_') && rule.key.endsWith('_actions')
+  const windowA = engagement ? intelA.engagement : intelA.activity
+  const windowB = engagement ? intelB.engagement : intelB.activity
+  if (rule.requiredSource && (windowA?.source !== rule.requiredSource || windowB?.source !== rule.requiredSource ||
+      (engagement && intelA.activity?.source !== intelB.activity?.source))) {
+    return {
+      metricKey: rule.key, eligible: false, winner: null,
+      reason: `Metric requires matching profiles and source '${rule.requiredSource}'`
     }
   }
 
-  // 5. Collection state constraint check
-  if (rule.requiredCollectionState) {
-    const stateA = intelA.activity?.source === 'rest_event_stream' ? intelA.activity.collectionState : null
-    const stateB = intelB.activity?.source === 'rest_event_stream' ? intelB.activity.collectionState : null
-    if (stateA !== rule.requiredCollectionState || stateB !== rule.requiredCollectionState) {
-      return {
-        metricKey: rule.key,
-        eligible: false,
-        winner: null,
-        reason: `Comparison requires REST collectionState '${rule.requiredCollectionState}' on both profiles`
-      }
+  if (rule.requiredCollectionState &&
+      (windowA?.collectionState !== rule.requiredCollectionState || windowB?.collectionState !== rule.requiredCollectionState)) {
+    return {
+      metricKey: rule.key, eligible: false, winner: null,
+      reason: `Comparison requires REST collectionState '${rule.requiredCollectionState}' on both profiles`
     }
   }
 
-  // 6. Window parity check (only if metric scope is 'window')
-  if (rule.requiresWindowParity) {
-    if (
-      intelA.activity?.observationWindowStart !== intelB.activity?.observationWindowStart ||
-      intelA.activity?.observationWindowEnd !== intelB.activity?.observationWindowEnd
-    ) {
-      return {
-        metricKey: rule.key,
-        eligible: false,
-        winner: null,
-        reason: 'Observation window start/end timestamps do not match'
-      }
+  if (rule.requiresWindowParity &&
+      (windowA?.observationWindowStart !== windowB?.observationWindowStart || windowA?.observationWindowEnd !== windowB?.observationWindowEnd ||
+       windowA?.observationWindowDays !== windowB?.observationWindowDays || !Number.isFinite(Date.parse(windowA?.observationWindowStart)) ||
+       !(Date.parse(windowA.observationWindowStart) < Date.parse(windowA.observationWindowEnd)))) {
+    return {
+      metricKey: rule.key, eligible: false, winner: null,
+      reason: 'Observation window start/end timestamps do not match'
     }
   }
 

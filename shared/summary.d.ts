@@ -17,11 +17,12 @@ export interface SummaryMetrics {
     watch: number
     stale: number
     archived: number
+    unknown: number
   }
   language: { name: string; pct: number } | null
   timing: {
-    hour: number
-    weekday: string
+    hour: number | null
+    weekday: string | null
     sampled: number
   } | null
 }
@@ -42,6 +43,8 @@ export function determineCoverage(options: {
     isTruncated?: boolean
     oldestEventDate?: string | null
     observedDaysCount?: number
+    source?: string
+    collectionState?: string
     eventsUnavailable?: boolean
     isEstimated?: boolean
   }

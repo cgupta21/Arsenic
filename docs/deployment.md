@@ -47,10 +47,10 @@ The production application is hosted on Vercel as a unified full-stack project:
 
 ### Request Lifecycle & Concurrency Resilience
 - **Parallel Upstream Fetching:** Calls `/users/:username`, `/users/:username/repos`, and `/users/:username/events/public` simultaneously via `Promise.all` to avoid sequential network waterfalls.
-- **Bounded Commit Timing Race:** Commit history analysis is capped at the top 3 active non-fork repositories and raced against a 3.5s timeout (`Promise.race`).
-- **Dedicated Request Timeouts:** Backend queries are bounded by a 9-second timeout (`GITHUB_FETCH_TIMEOUT_MS`), and frontend requests by an 18-second timeout (`DEFAULT_REQUEST_TIMEOUT_MS`).
+- **Bounded Commit Timing Race:** Commit history analysis is capped at the top 3 active non-fork repositories and cancelled after 3.5 seconds.
+- **Dedicated Request Timeouts:** Backend GitHub requests and OAuth fetches default to a 9-second timeout (`GITHUB_FETCH_TIMEOUT_MS`), and frontend requests by an 18-second timeout (`DEFAULT_REQUEST_TIMEOUT_MS`). Profile operations have a 17-second server work budget including guest queue time.
 - **Cancellation & Out-of-Order Protection:** In-flight browser requests are aborted via `AbortController` on query changes or unmounts, and generation counters (`genRef`) discard stale responses.
-- **Graceful Error Recovery:** Granular mapping of HTTP 400 (invalid user), 401 (auth expired), 404 (user not found), 429 (rate limited with reset time), and 504 (timeout) with dedicated recovery UI.
+- **Graceful Error Recovery:** The API returns 400 for invalid input, 401 for session or quota errors, 403 for forbidden origins, 404 for missing users, 405 for unsupported methods, 413 for oversized bodies, 415 for unsupported content, 429 for throttling, 502 for upstream failure, 503 for local saturation and 504 for timeouts.
 
 ### Deploying to Vercel
 1. Import the repository in your [Vercel Dashboard](https://vercel.com/new).
@@ -58,10 +58,10 @@ The production application is hosted on Vercel as a unified full-stack project:
    - **Framework Preset:** Vite
    - **Build Command:** `npm run build`
    - **Output Directory:** `client/dist`
-   - **Install Command:** `npm install`
+   - **Install Command:** `npm ci --include=dev`
 3. Configure **Environment Variables** for the Production environment:
    - `SESSION_SECRET`: Random 32+ character string.
-   - `GITHUB_TOKEN`: GitHub Personal Access Token to avoid unauthenticated rate limits.
+   - `GITHUB_TOKEN`: Least-privileged service token for public data only. Verify the actual viewer visibility with controlled staging accounts.
    - `TRUST_PROXY`: `1`.
    - `CLIENT_ORIGIN`: `https://<your-project>.vercel.app`.
    - Optional: GitHub and Google OAuth credentials (see below).
@@ -74,6 +74,8 @@ The production application is hosted on Vercel as a unified full-stack project:
 > **Important Note on Callback URLs:**<br>
 > The public production callback URL registered with GitHub is `https://arsenic-rho.vercel.app/auth/github/callback`.<br>
 > On Vercel, `vercel.json` transparently rewrites incoming requests for `/auth/github/callback` to the internal serverless function `/api/auth/github/callback`. Do **not** register `/api/auth/github/callback` in GitHub OAuth settings or in `GITHUB_CALLBACK_URL`; always configure the public `/auth/github/callback` URL.
+
+Before release, test public and self profiles with private contribution sharing enabled and disabled. Verify the active identity, restricted counts, total calendar, summaries and exports under guest, Google, GitHub self and other-user sessions. Inspect edge cache headers on hits and failures. Never capture token values or raw callback URLs in logs.
 
 ### GitHub OAuth App Setup
 1. In GitHub, go to **Settings → Developer settings → OAuth Apps → New OAuth App**.

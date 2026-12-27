@@ -1,10 +1,20 @@
 const GITHUB_USERNAME_REGEX = /^(?!.*--)[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$/
 
 export default function handler(req, res) {
-  const rawUser = req.query?.username || (req.url ? req.url.split('?')[0].split('/').pop() : '') || ''
-  const username = decodeURIComponent(String(rawUser)).replace(/^@/, '').trim()
-
-  if (!username || !GITHUB_USERNAME_REGEX.test(username)) {
+  if (req.method && !['GET', 'HEAD'].includes(req.method)) {
+    res.setHeader('Allow', 'GET, HEAD')
+    return res.status(405).send('Method not allowed')
+  }
+  const rawUser = req.query?.username ?? req.url?.split('?')[0].split('/').pop()
+  let username = ''
+  if (typeof rawUser === 'string') {
+    try {
+      username = decodeURIComponent(rawUser).replace(/^@/, '').trim()
+    } catch {
+      // A malformed percent escape is an invalid route parameter.
+    }
+  }
+  if (!GITHUB_USERNAME_REGEX.test(username)) {
     res.setHeader('Content-Type', 'text/plain; charset=utf-8')
     res.setHeader('X-Content-Type-Options', 'nosniff')
     res.setHeader('X-Frame-Options', 'SAMEORIGIN')

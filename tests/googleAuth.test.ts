@@ -11,10 +11,10 @@
  *  - /auth/google/callback handles failed token exchange safely (no leaked secrets)
  *  - /auth/google/callback rejects invalid token signatures, issuers, audiences, expired tokens, and missing subjects
  *  - /auth/google/callback successfully authenticates with valid Google tokens and creates googleUser session
- *  - /auth/google/callback does not overwrite an existing GitHub session unnecessarily
+ *  - /auth/google/callback replaces the existing GitHub identity
  *  - /auth/google/callback failures do not destroy an existing GitHub session
  *  - /api/me returns googleUser when only googleUser is in session
- *  - /api/me returns githubUser (preferred) when both fields are present
+ *  - /api/me rejects legacy sessions containing both providers
  *  - /api/me provider field is 'google' / 'github' respectively
  *  - Guest search limit is bypassed by googleUser session
  *  - Unauthenticated guest users are constrained by the search limit
@@ -28,7 +28,7 @@ import { describe, expect, it, vi, afterEach, beforeAll } from 'vitest'
 import app, { resolveSessionSecret } from '../server/index.js'
 import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
-import { sealData } from 'iron-session'
+import { sealData, unsealData } from 'iron-session'
 import crypto from 'node:crypto'
 import { generateKeyPair, exportJWK, SignJWT } from 'jose'
 
@@ -62,6 +62,7 @@ function inProcessFetch(
         method: options.method ?? 'GET',
         headers: {
           Origin: 'http://127.0.0.1:5173',
+          'X-Forwarded-Host': '127.0.0.1:5173',
           ...(options.headers ?? {}),
         },
         body: options.body,
@@ -98,10 +99,16 @@ function inProcessFetch(
 // Helpers
 // ---------------------------------------------------------------------------
 
-function createSignedStateCookie(state: string) {
-  const sessionSecret = resolveSessionSecret(process.env)
-  const sig = crypto.createHmac('sha256', sessionSecret).update(state).digest('hex')
-  return `oauth_state=${encodeURIComponent(`${state}.${sig}`)}`
+let fixtureNonce: string
+async function createSignedStateCookie(state: string) {
+  fixtureNonce = crypto.randomBytes(24).toString('hex')
+  const signed = await sealData({
+    state, provider: 'google', issuedAt: Date.now(), browser: crypto.randomUUID(),
+    nonce: fixtureNonce, verifier: crypto.randomBytes(32).toString('base64url'),
+    redirectUri: 'http://127.0.0.1:5173/auth/google/callback',
+    frontendOrigin: 'http://127.0.0.1:5173'
+  }, { password: SESSION_PASSWORD, ttl: 600 })
+  return 'oauth_state=' + signed
 }
 
 async function createMockGoogleIdToken(
@@ -114,6 +121,7 @@ async function createMockGoogleIdToken(
     email: 'ada@example.com',
     picture: 'https://lh3.googleusercontent.com/a/mock-pic',
     email_verified: true,
+    nonce: fixtureNonce,
     ...payload,
   })
     .setProtectedHeader({ alg: 'RS256', kid: options.kid ?? 'test-google-kid-1' })
@@ -141,8 +149,10 @@ async function sealedGoogleSession(overrides: Record<string, unknown> = {}) {
 
 async function sealedGithubSession(overrides: Record<string, unknown> = {}) {
   const data = {
-    githubUser: { login: 'testuser', name: 'Test User', avatar_url: 'https://avatars.githubusercontent.com/u/1' },
+    githubUser: { id: 98, login: 'testuser', name: 'Test User', avatar_url: 'https://avatars.githubusercontent.com/u/1' },
     githubAccessToken: 'ghs_fake_token',
+    githubScopes: ['read:user'],
+    hasPrivateContributionsScope: true,
     ...overrides,
   }
   const sealed = await sealData(data, { password: SESSION_PASSWORD, ttl: 7 * 24 * 3600 })
@@ -217,7 +227,7 @@ describe('GET /auth/google/callback — input & state validation', () => {
 
   it('returns 400 when state parameter does not match the cookie', async () => {
     const state = crypto.randomBytes(24).toString('hex')
-    const cookie = createSignedStateCookie(state)
+    const cookie = await createSignedStateCookie(state)
 
     // Pass a different state value in the query but the cookie from original state
     const res = await inProcessFetch('/auth/google/callback?code=abc&state=tampered_state', {
@@ -241,7 +251,7 @@ describe('GET /auth/google/callback — input & state validation', () => {
 
   it('returns 400 when authorization code is missing', async () => {
     const state = crypto.randomBytes(24).toString('hex')
-    const cookie = createSignedStateCookie(state)
+    const cookie = await createSignedStateCookie(state)
 
     const res = await inProcessFetch(`/auth/google/callback?state=${state}`, {
       headers: { Cookie: cookie },
@@ -252,7 +262,7 @@ describe('GET /auth/google/callback — input & state validation', () => {
 
   it('returns 501 when Google OAuth credentials are not set on callback', async () => {
     const state = crypto.randomBytes(24).toString('hex')
-    const cookie = createSignedStateCookie(state)
+    const cookie = await createSignedStateCookie(state)
 
     const savedId = process.env.GOOGLE_CLIENT_ID
     const savedSecret = process.env.GOOGLE_CLIENT_SECRET
@@ -275,7 +285,10 @@ describe('GET /auth/google/callback — input & state validation', () => {
     process.env.GOOGLE_CLIENT_ID = 'test-id'
     process.env.GOOGLE_CLIENT_SECRET = 'test-secret'
     try {
-      const res = await inProcessFetch('/auth/google/callback?error=access_denied&state=anything')
+      const state = crypto.randomBytes(24).toString('hex')
+      const res = await inProcessFetch('/auth/google/callback?error=access_denied&state=' + state, {
+        headers: { Cookie: await createSignedStateCookie(state) }
+      })
       expect([301, 302, 303, 307, 308]).toContain(res.status)
       const location = res.headers['location'] ?? ''
       expect(location).toContain('auth_error=google_denied')
@@ -306,7 +319,7 @@ describe('GET /auth/google/callback — token exchange and JWT verification', ()
     process.env.GOOGLE_CLIENT_SECRET = testClientSecret
 
     const state = crypto.randomBytes(24).toString('hex')
-    const cookie = createSignedStateCookie(state)
+    const cookie = await createSignedStateCookie(state)
 
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : (input as Request).url
@@ -336,7 +349,7 @@ describe('GET /auth/google/callback — token exchange and JWT verification', ()
     process.env.GOOGLE_CLIENT_SECRET = testClientSecret
 
     const state = crypto.randomBytes(24).toString('hex')
-    const cookie = createSignedStateCookie(state)
+    const cookie = await createSignedStateCookie(state)
 
     // Sign with an unrelated foreign key pair
     const foreignKey = await generateKeyPair('RS256')
@@ -372,7 +385,7 @@ describe('GET /auth/google/callback — token exchange and JWT verification', ()
     process.env.GOOGLE_CLIENT_SECRET = testClientSecret
 
     const state = crypto.randomBytes(24).toString('hex')
-    const cookie = createSignedStateCookie(state)
+    const cookie = await createSignedStateCookie(state)
 
     const wrongAudienceToken = await createMockGoogleIdToken({}, { audience: 'different-client-id.apps.googleusercontent.com' })
 
@@ -406,7 +419,7 @@ describe('GET /auth/google/callback — token exchange and JWT verification', ()
     process.env.GOOGLE_CLIENT_SECRET = testClientSecret
 
     const state = crypto.randomBytes(24).toString('hex')
-    const cookie = createSignedStateCookie(state)
+    const cookie = await createSignedStateCookie(state)
 
     const wrongIssuerToken = await createMockGoogleIdToken({}, { issuer: 'https://fake-issuer.com' })
 
@@ -440,7 +453,7 @@ describe('GET /auth/google/callback — token exchange and JWT verification', ()
     process.env.GOOGLE_CLIENT_SECRET = testClientSecret
 
     const state = crypto.randomBytes(24).toString('hex')
-    const cookie = createSignedStateCookie(state)
+    const cookie = await createSignedStateCookie(state)
 
     const validIdToken = await createMockGoogleIdToken({
       sub: 'google-sub-valid-456',
@@ -492,14 +505,14 @@ describe('GET /auth/google/callback — token exchange and JWT verification', ()
     expect(user.avatar_url).toBe('https://lh3.googleusercontent.com/a/grace')
   })
 
-  it('does not overwrite an existing GitHub session when Google auth completes', async () => {
+  it('replaces the existing GitHub identity and token when Google auth completes', async () => {
     process.env.GOOGLE_CLIENT_ID = testClientId
     process.env.GOOGLE_CLIENT_SECRET = testClientSecret
 
     const state = crypto.randomBytes(24).toString('hex')
-    const stateCookie = createSignedStateCookie(state)
+    const stateCookie = await createSignedStateCookie(state)
     const existingGithubCookie = await sealedGithubSession({
-      githubUser: { login: 'github_pro', name: 'Pro Dev', avatar_url: 'https://avatars.githubusercontent.com/u/99' },
+      githubUser: { id: 98, login: 'github-pro', name: 'Pro Dev', avatar_url: 'https://avatars.githubusercontent.com/u/99' },
       githubAccessToken: 'ghs_original_token'
     })
 
@@ -538,12 +551,17 @@ describe('GET /auth/google/callback — token exchange and JWT verification', ()
     expect(match).not.toBeNull()
     const updatedCookie = `session=${match![1]}`
 
-    // Query /api/me: GitHub identity takes precedence and was not deleted/overwritten!
+    const saved = await unsealData(match![1], { password: SESSION_PASSWORD })
+    expect(saved).not.toHaveProperty('githubUser')
+    expect(saved).not.toHaveProperty('githubAccessToken')
+    expect(saved).not.toHaveProperty('githubScopes')
+    expect(saved).not.toHaveProperty('hasPrivateContributionsScope')
     const meRes = await inProcessFetch('/api/me', { headers: { Cookie: updatedCookie } })
     const meBody = meRes.json()
-    expect(meBody.provider).toBe('github')
+    expect(meBody.provider).toBe('google')
+    expect(meBody.hasPrivateContributionsScope).toBe(false)
     const user = meBody.user as Record<string, unknown>
-    expect(user.login).toBe('github_pro')
+    expect(user.login).toBe('dev@gmail.com')
   })
 
   it('does not destroy existing GitHub session when Google callback encounters an error', async () => {
@@ -551,20 +569,21 @@ describe('GET /auth/google/callback — token exchange and JWT verification', ()
     process.env.GOOGLE_CLIENT_SECRET = testClientSecret
 
     const existingGithubCookie = await sealedGithubSession({
-      githubUser: { login: 'github_keeper', name: 'Keeper', avatar_url: 'https://avatars.githubusercontent.com/u/101' },
+      githubUser: { id: 98, login: 'github-keeper', name: 'Keeper', avatar_url: 'https://avatars.githubusercontent.com/u/101' },
       githubAccessToken: 'ghs_keeper_token'
     })
 
     // Denied consent
-    const res = await inProcessFetch('/auth/google/callback?error=access_denied&state=xyz', {
-      headers: { Cookie: existingGithubCookie },
+    const state = crypto.randomBytes(24).toString('hex')
+    const res = await inProcessFetch('/auth/google/callback?error=access_denied&state=' + state, {
+      headers: { Cookie: (await createSignedStateCookie(state)) + '; ' + existingGithubCookie },
     })
     expect([301, 302, 303, 307, 308]).toContain(res.status)
 
     // Verify existing GitHub session is completely intact
     const meRes = await inProcessFetch('/api/me', { headers: { Cookie: existingGithubCookie } })
     const user = meRes.json().user as Record<string, unknown>
-    expect(user.login).toBe('github_keeper')
+    expect(user.login).toBe('github-keeper')
   })
 })
 
@@ -603,15 +622,16 @@ describe('GET /api/me — provider-aware session response', () => {
     expect(user.login).toBe('testuser')
   })
 
-  it('prefers githubUser over googleUser when both are in session', async () => {
+  it('fails closed when both providers are in a legacy session', async () => {
     const cookie = await sealedGithubSession({
       googleUser: { id: 'g', name: 'G', email: 'g@g.com', avatar_url: null, login: 'g@g.com' }
     })
     const res = await inProcessFetch('/api/me', { headers: { Cookie: cookie } })
     const body = res.json()
-    expect(body.provider).toBe('github')
-    const user = body.user as Record<string, unknown>
-    expect(user.login).toBe('testuser')
+    expect(body.provider).toBeNull()
+    expect(body.user).toBeNull()
+    expect(body.hasPrivateContributionsScope).toBe(false)
+    expect(res.headers['set-cookie']).toContain('Max-Age=0')
   })
 })
 
@@ -686,8 +706,10 @@ describe('GitHub regression — existing GitHub auth unaffected', () => {
     expect(typeof user.avatar_url).toBe('string')
   })
 
-  it('GET /auth/github still redirects to github.com when GITHUB_CLIENT_ID is set', async () => {
+  it('GET /auth/github still redirects to github.com when credentials are set', async () => {
     const saved = process.env.GITHUB_CLIENT_ID
+    const savedSecret = process.env.GITHUB_CLIENT_SECRET
+    process.env.GITHUB_CLIENT_SECRET = 'test-gh-client-secret'
     process.env.GITHUB_CLIENT_ID = 'test-gh-client-id'
     try {
       const res = await inProcessFetch('/auth/github')
@@ -696,6 +718,7 @@ describe('GitHub regression — existing GitHub auth unaffected', () => {
       expect(location).toContain('github.com/login/oauth/authorize')
     } finally {
       process.env.GITHUB_CLIENT_ID = saved ?? ''
+      process.env.GITHUB_CLIENT_SECRET = savedSecret ?? ''
     }
   })
 })

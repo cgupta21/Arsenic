@@ -90,14 +90,14 @@ export function TermsOfService({ onBackToHome, onNavigateTo }: LegalPageProps) {
           <section className="legalSection">
             <h2>3. Description of Service &amp; Data Sources</h2>
             <p>
-              Arsenic provides developer intelligence, repository activity metrics, contribution cadence visualizations, and automated profile summaries based on publicly available data obtained through the GitHub REST and GraphQL APIs.
+              Arsenic provides developer intelligence, repository activity metrics, contribution cadence visualizations, and automated profile summaries based on GitHub REST and GraphQL data. Verified GitHub self-analysis may include aggregate private contribution counts.
             </p>
             <p>
               <strong>Important Clarifications:</strong>
             </p>
             <ul>
               <li>
-                <strong>Informational Purpose Only:</strong> All metrics, health scores (0–100), timing distribution graphs, and automated summaries are generated algorithmically for informational, educational, and exploratory purposes. They do not constitute formal employment assessments, technical endorsements, or professional evaluations.
+                <strong>Informational Purpose Only:</strong> All metrics, repository health labels, timing distribution graphs, and automated summaries are generated algorithmically for informational, educational, and exploratory purposes. They do not constitute formal employment assessments, technical endorsements, or professional evaluations.
               </li>
               <li>
                 <strong>Third-Party Data Dependency:</strong> Arsenic relies entirely on telemetry reported by GitHub APIs. We do not independently verify, modify, or guarantee the accuracy, completeness, or timeliness of public GitHub commit events, repository stars, forks, or profile descriptions. Users should verify critical codebase information directly on GitHub.
@@ -112,13 +112,13 @@ export function TermsOfService({ onBackToHome, onNavigateTo }: LegalPageProps) {
             <h2>4. Authentication &amp; User Accounts</h2>
             <ul>
               <li>
-                <strong>Optional Sign-In:</strong> You may explore Arsenic as a guest without creating an account or signing in. Unauthenticated visitors receive a standard allowance of free searches.
+                <strong>Optional Sign-In:</strong> You may explore Arsenic as a guest without creating an account or signing in. Guests can analyze three distinct profiles per session across dashboards, comparisons and summaries.
               </li>
               <li>
-                <strong>OAuth Authentication:</strong> To unlock unlimited queries, you may optionally sign in using your existing GitHub or Google account. We request read-only permissions and do not receive or store your third-party account passwords.
+                <strong>OAuth Authentication:</strong> Signing in with GitHub or Google removes the guest search cap. API, summary and service rate limits still apply. Only verified GitHub self-analysis with read:user can use a personal GitHub credential. Google and other public requests use the shared server token when configured or public REST estimates otherwise. We request read-only permissions and do not receive or store your third-party account passwords.
               </li>
               <li>
-                <strong>Session Security:</strong> You are responsible for maintaining the security of your device and the OAuth credentials used to access the Service. You can terminate your active session at any time by clicking &quot;Sign out&quot; or by revoking access in your GitHub or Google account security settings.
+                <strong>Session Security:</strong> You are responsible for maintaining the security of your device and the OAuth credentials used to access the Service. Sign out to clear this browser’s session. A previously copied cookie can remain valid until expiration or key rotation. Revoke provider permissions separately in your GitHub or Google account settings.
               </li>
             </ul>
           </section>

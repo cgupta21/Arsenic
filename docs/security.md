@@ -8,7 +8,7 @@ This document outlines the security architecture, Content Security Policy (CSP),
 
 Arsenic is designed with a defense-in-depth security model:
 - **No Persistent Database:** Arsenic does not store user profiles, passwords, or repository data in a database.
-- **Server-Side Token Isolation:** Third-party OAuth client secrets and personal access tokens are stored strictly in server-side environment variables and are never transmitted to the browser.
+- **Server-Side Token Isolation:** OAuth client secrets and the service credential stay in server configuration. A verified GitHub user credential is carried only inside the sealed HttpOnly session cookie. The API never returns that credential in JSON.
 - **Encrypted Client Sessions:** Authentication state is held in encrypted, signed HTTP-only cookies via `iron-session`.
 - **Strict Input Validation:** All user-supplied parameters are validated against strict format constraints before any upstream API request is dispatched.
 - **Comprehensive HTTP Security Headers:** Enforced at both the edge CDN level (`vercel.json`) and the Express application layer (`server/index.js` via Helmet).
@@ -19,7 +19,7 @@ Arsenic is designed with a defense-in-depth security model:
 
 - **Environment File Isolation:** Local secret configuration is kept in `.env`, which is explicitly excluded from version control via `.gitignore` (`.env` and `.env.*`).
 - **Template Hygiene:** Only safe placeholder values are committed in `.env.example`.
-- **No Token Exposure to Client:** All requests to GitHub REST, GitHub GraphQL, and Google OAuth endpoints originate from backend serverless functions or the standalone Express server. The client-side React SPA receives only sanitized JSON payloads.
+- **Credential handling:** The browser carries a sealed GitHub credential only for a verified read:user grant. All requests to GitHub REST, GitHub GraphQL, and Google OAuth endpoints originate from backend serverless functions or the standalone Express server. Identity and data endpoints return private, no-store. The independent crawler metadata response remains public. Provider failures log fixed diagnostic codes without token, claim or request bodies.
 - **Secret Generation:** The session encryption key (`SESSION_SECRET`) must be a cryptographically secure random string of at least 32 characters.
   ```bash
   node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
@@ -79,14 +79,11 @@ To verify that CSP directives are actively enforced and not generating violation
 
 To prevent Cross-Site Request Forgery (CSRF) during third-party authentication:
 
-1. **State Nonce Generation:** Upon initiating `/auth/github` or `/auth/google`, the backend creates a 48-character cryptographically random nonce.
-2. **HMAC Signature:** The server signs the nonce with HMAC-SHA256 using `SESSION_SECRET`.
-3. **Dual State Persistence:**
-   - The signed state is stored in an HTTP-only `oauth_state` cookie (`SameSite=Lax`, `Max-Age=600`, `Secure` in production).
-   - The state is also mirrored into the encrypted session (`req.session.oauthState`) to protect against environments that drop transient cookies during cross-site redirects.
-4. **Verification & Cleanup:**
-   - When the provider invokes the callback URL (`/auth/github/callback` or `/auth/google/callback`), the returned `state` parameter is verified against the signed cookie or session state.
-   - Both tokens are cleared immediately upon validation to prevent replay attacks.
+1. **Transaction.** Both providers use a fresh 48-character state and S256 PKCE. Google also uses a transaction nonce. A ten-minute iron-session seal protects the verifier, provider, callback and trusted origin.
+2. **Dual persistence.** The seal is held in the HttpOnly oauth_state cookie and mirrored in the session. The server checks both copies when present. It rejects invalid encodings, mismatches, expired state and a wrong provider. The 600-second deadline applies even to the session mirror.
+3. **Consumption.** A verified transaction is consumed before token exchange, including denied consent. The local registry rejects duplicate callbacks and superseded flows on the same process. The identity is replaced only after provider verification and a successful save.
+4. **Limitations.** The registry is process-local. A warm instance cannot enforce one-use state across every serverless instance. Provider codes are single-use. Logout expires cookies in the current browser. Previously copied sealed sessions can remain valid for up to seven days. No centralized revocation is configured.
+5. **Private access.** A personal GitHub token is used only for the verified owner. Google and other public requests use the service token or unauthenticated REST. Private requests revalidate the token, subject and grant before reading the calendar. Public fallback never inherits personal credentials. Private self-results and their summaries bypass process caches. The public service token must be restricted to public visibility and verified with staging accounts.
 
 For more details on OAuth workflows, refer to the [Authentication & Sessions Documentation](authentication.md).
 
@@ -111,8 +108,9 @@ All incoming API requests are validated prior to initiating upstream requests:
 
 ## 7. Client-Side Export Security & Canvas Safety
 
-The developer summary card export relies on `html2canvas` and `jsPDF`. To ensure secure, reliable rasterization:
+Profile card exports use `html2canvas` for rasterization and `jsPDF` in a dedicated worker for PDF encoding.
 
 - **CORS Handling:** External avatar images specify `crossOrigin="anonymous"` to prevent canvas tainting.
-- **Memory Protection:** The canvas element is passed directly to `jsPDF` rather than converting large base64 data URLs in intermediate memory buffers.
-- **Font Availability:** Exports await `document.fonts.ready` prior to snapshotting to avoid layout reflows during capture.
+- **File delivery:** Desktop browsers use a download link. Coarse-pointer devices with file sharing can use native sharing. Denied shares fall back to a download. A cancelled share leaves the controls ready for another attempt.
+- **Memory Protection:** A PNG blob is downloaded directly or transferred as bytes to the PDF worker. The worker terminates on completion, failure, cancellation or timeout.
+- **Font Availability:** Font and image waits have separate deadlines. Loading the renderer, rendering, PNG encoding and PDF serialization also have deadlines. Failed exports restore both controls.

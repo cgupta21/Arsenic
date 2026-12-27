@@ -43,6 +43,7 @@ function inProcessFetch(
           r.headers.forEach((value, key) => {
             hdrs[key] = value
           })
+          hdrs['set-cookie'] = r.headers.getSetCookie().join('; ')
           resolve({
             status: r.status,
             json: () => JSON.parse(text) as Record<string, unknown>,
@@ -70,6 +71,7 @@ describe('POST /auth/logout', () => {
       ? (setCookie as string[]).join('; ')
       : String(setCookie ?? '')
     expect(cookieStr.toLowerCase()).toContain('session=')
+    expect(cookieStr.toLowerCase()).toContain('oauth_state=')
     expect(cookieStr.toLowerCase()).toContain('max-age=0')
   })
 
@@ -88,6 +90,7 @@ describe('POST /auth/logout', () => {
       ? (setCookie as string[]).join('; ')
       : String(setCookie ?? '')
     expect(cookieStr.toLowerCase()).toContain('session=')
+    expect(cookieStr.toLowerCase()).toContain('oauth_state=')
     expect(cookieStr.toLowerCase()).toContain('max-age=0')
   })
 })

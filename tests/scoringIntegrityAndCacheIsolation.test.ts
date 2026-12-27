@@ -51,6 +51,7 @@ interface ServerModule {
       isEstimated: boolean
       isTruncated: boolean
       eventsUnavailable?: boolean
+      collectionState?: string
       oldestEventDate: string | null
       eventCount: number
       observedDaysCount: number
@@ -74,11 +75,12 @@ const {
 
 function inProcessFetch(
   path: string,
-  options: { method?: string; headers?: Record<string, string>; body?: string } = {}
+  options: { method?: string; headers?: Record<string, string>; body?: string; handler?: typeof app } = {}
 ): Promise<{ status: number; json: () => Record<string, unknown>; headers: Record<string, string> }> {
   return new Promise((resolve, reject) => {
     const server = createServer((req, res) => {
-      ;(app as (req: unknown, res: unknown) => void)(req, res)
+      const handler = options.handler ?? app
+      handler(req, res)
     })
     server.listen(0, '127.0.0.1', () => {
       const { port } = server.address() as AddressInfo
@@ -243,7 +245,7 @@ describe('M-01: Contribution Scoring Integrity, Data Quality & Cache Isolation',
       expect(unobservedDays.length).toBeGreaterThan(0)
     })
 
-    it('does not flag isTruncated when event count is below page limit', () => {
+    it('keeps short feeds partial even below the page limit', () => {
       const now = new Date()
       const events = Array.from({ length: 25 }, (_, i) => {
         const eventDate = new Date(now.getTime() - i * 86400000)
@@ -256,14 +258,13 @@ describe('M-01: Contribution Scoring Integrity, Data Quality & Cache Isolation',
       })
 
       const result = contributionsFromEvents(events)
-      expect(result.dataQuality.isTruncated).toBe(false)
+      expect(result.dataQuality.isTruncated).toBe(true)
+      expect(result.dataQuality.observedDaysCount).toBe(25)
       expect(result.dataQuality.eventCount).toBe(25)
 
-      // All days should be marked as observed
-      const allObserved = result.contributionCalendar.weeks[0].contributionDays.every(
-        (d: { isObserved?: boolean }) => Boolean(d.isObserved)
-      )
-      expect(allObserved).toBe(true)
+      const days = result.contributionCalendar.weeks[0].contributionDays
+      expect(days.filter((d: { isObserved?: boolean }) => d.isObserved)).toHaveLength(25)
+      expect(days[0].isObserved).toBe(false)
     })
 
     it('represents collaboration as null and renormalizes score when isTruncated is true', () => {
@@ -296,11 +297,11 @@ describe('M-01: Contribution Scoring Integrity, Data Quality & Cache Isolation',
   describe('3. Zero-Event and Empty-Calendar Cases', () => {
     it('handles empty events array cleanly without crashing or producing NaN', () => {
       const result = contributionsFromEvents([])
-      expect(result.contributionCalendar.totalContributions).toBe(0)
-      expect(result.totalPullRequestContributions).toBe(0)
-      expect(result.totalIssueContributions).toBe(0)
-      expect(result.totalPullRequestReviewContributions).toBe(0)
-      expect(result.dataQuality.isTruncated).toBe(false)
+      expect(result.contributionCalendar.totalContributions).toBeNull()
+      expect(result.totalPullRequestContributions).toBeNull()
+      expect(result.totalIssueContributions).toBeNull()
+      expect(result.totalPullRequestReviewContributions).toBeNull()
+      expect(result.dataQuality.isTruncated).toBe(true)
       expect(result.dataQuality.eventsUnavailable).toBe(false)
       expect(result.dataQuality.eventCount).toBe(0)
       expect(result.dataQuality.oldestEventDate).toBeNull()
@@ -345,7 +346,8 @@ describe('M-01: Contribution Scoring Integrity, Data Quality & Cache Isolation',
 
       const result = contributionsFromEvents(events)
       expect(result.contributionCalendar.totalContributions).toBe(1)
-      expect(result.dataQuality.eventCount).toBe(5)
+      expect(result.dataQuality.eventCount).toBe(1)
+      expect(result.dataQuality.collectionState).toBe('incomplete')
     })
 
     it('clamps negative, non-numeric, or null score inputs cleanly', () => {
@@ -467,13 +469,13 @@ describe('M-01: Contribution Scoring Integrity, Data Quality & Cache Isolation',
         summaryCache.set(`user-active-${i}::estimated`, { summary: 'active', expires: now + 60000 })
       }
 
-      expect(summaryCache.size).toBe(205)
+      expect(summaryCache.size).toBe(105)
 
       // Add a new entry through setSummaryCache
       setSummaryCache('newuser::verified', 'new summary')
 
-      // Expired entries should be pruned, keeping size within 201
-      expect(summaryCache.size).toBeLessThanOrEqual(201)
+      // Expired entries are rejected on insertion, leaving all 105 live entries.
+      expect(summaryCache.size).toBe(106)
       expect(summaryCache.get('newuser::verified')?.summary).toBe('new summary')
       expect(summaryCache.get('user-old-0::estimated')).toBeUndefined()
     })
@@ -533,6 +535,19 @@ describe('M-01: Contribution Scoring Integrity, Data Quality & Cache Isolation',
   // 8. HTTP-Level Integration Tests (inProcessFetch)
   // -------------------------------------------------------------------------
   describe('8. HTTP-Level Integration Tests', () => {
+    // Public reads use the service credential, never an unscoped personal token.
+    async function serverWithServiceToken() {
+      vi.stubEnv('GITHUB_TOKEN', 'service-fixture')
+      vi.resetModules()
+      try {
+        // @ts-expect-error – server/index.js has no declaration file
+        const service = await import('../server/index.js')
+        return service as ServerModule & { default: typeof app }
+      } finally {
+        vi.unstubAllEnvs()
+      }
+    }
+
     it('Requirement 1: Guest request uses estimated REST data; subsequent authenticated request uses verified GraphQL data', async () => {
       const targetUser = 'tiereduser'
       let graphqlCalled = false
@@ -598,21 +613,22 @@ describe('M-01: Contribution Scoring Integrity, Data Quality & Cache Isolation',
       expect(restEventsCalled).toBe(true)
 
       // 2. Authenticated request for targetUser's profile
+      const service = await serverWithServiceToken()
       const authCookie = await createAuthCookie({
-        githubUser: { login: targetUser },
+        githubUser: { id: 101, login: targetUser },
         githubAccessToken: 'token-valid-auth',
         hasPrivateContributionsScope: false
       })
 
       const authRes = await inProcessFetch(`/api/dashboard/${targetUser}`, {
-        headers: { Cookie: authCookie }
+        handler: service.default, headers: { Cookie: authCookie }
       })
 
       expect(authRes.status).toBe(200)
       const authData = authRes.json()
       expect(authData.estimated).toBe(false)
       expect(graphqlCalled).toBe(true)
-      expect(cache.has(`v3:${targetUser}::verified`)).toBe(true)
+      expect(service.cache.has(`v3:${targetUser}::verified`)).toBe(true)
       expect(cache.has(`v3:${targetUser}::estimated`)).toBe(true)
     })
 
@@ -645,23 +661,24 @@ describe('M-01: Contribution Scoring Integrity, Data Quality & Cache Isolation',
         return new Response('Not Found', { status: 404 })
       })
 
+      const service = await serverWithServiceToken()
       const authCookie = await createAuthCookie({
-        githubUser: { login: targetUser },
+        githubUser: { id: 101, login: targetUser },
         githubAccessToken: 'token-fallback',
         hasPrivateContributionsScope: false
       })
 
       const res = await inProcessFetch(`/api/dashboard/${targetUser}`, {
-        headers: { Cookie: authCookie }
+        handler: service.default, headers: { Cookie: authCookie }
       })
 
       expect(res.status).toBe(200)
       const data = res.json()
       expect(data.estimated).toBe(true)
       // Stored in ::estimated tier
-      expect(cache.has(`v3:${targetUser}::estimated`)).toBe(true)
+      expect(service.cache.has(`v3:${targetUser}::estimated`)).toBe(true)
       // ::verified tier was NOT poisoned
-      expect(cache.has(`v3:${targetUser}::verified`)).toBe(false)
+      expect(service.cache.has(`v3:${targetUser}::verified`)).toBe(false)
     })
 
     it('Requirement 3: Public events pagination fetches page 2 when appropriate and never fetches page 3', async () => {
@@ -1001,7 +1018,7 @@ describe('M-01: Contribution Scoring Integrity, Data Quality & Cache Isolation',
     })
 
     // Requirement 2: Successful empty events feed still correctly reports zero activity
-    it('2. Successful empty events feed still correctly reports confirmed zero activity', () => {
+    it('2. Successful empty feed leaves activity unknown', () => {
       const summary = generateDeveloperSummary({
         user: { login: 'trulyinactive', name: 'Truly Inactive' },
         repos: [{ status: 'stale', stargazers_count: 200, forks_count: 20 }],
@@ -1016,7 +1033,8 @@ describe('M-01: Contribution Scoring Integrity, Data Quality & Cache Isolation',
         dataQuality: { eventsUnavailable: false, isEstimated: true, isTruncated: false }
       })
 
-      expect(summary).toContain('No contribution activity was recorded in the analyzed window')
+      expect(summary).not.toContain('No contribution activity was recorded in the analyzed window')
+      expect(summary).not.toContain('0 active days')
     })
 
     // Requirement 3: No literal "null" in score/contribution UI labels or analytics
@@ -1117,7 +1135,7 @@ describe('M-01: Contribution Scoring Integrity, Data Quality & Cache Isolation',
       )
 
       expect(html).not.toContain('Solo Cadence')
-      expect(html).toContain('Telemetry Partial')
+      expect(html).toContain('Feed unavailable')
     })
 
     // Requirement 5: Heatmap distinguishes unobserved days from zero-contribution days
@@ -1179,8 +1197,9 @@ describe('M-01: Contribution Scoring Integrity, Data Quality & Cache Isolation',
         React.createElement(ContributionHeatmap, { data: zeroDash })
       )
       expect(zeroHtml).toContain('level0')
-      expect(zeroHtml).toContain('0 contributions')
-      expect(zeroHtml).not.toContain('levelUnobserved')
+      expect(zeroHtml).toContain('0 estimated contributions')
+      expect(zeroHtml).toContain('levelUnobserved')
+      expect(zeroHtml.match(/: 0 estimated contributions/g)).toHaveLength(2)
     })
 
     // Requirement 6: Multidimensional metric comparison prohibits declaring an overall winner when comparing incompatible sources

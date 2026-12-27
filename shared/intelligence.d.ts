@@ -20,7 +20,11 @@ export type TelemetrySource = 'graphql_calendar' | 'rest_event_stream';
 export type RestCollectionState = 'complete' | 'limit_reached' | 'incomplete' | 'unavailable';
 
 export interface RepositoryCoverage {
-  totalOwnedPublicRepos: number;
+  totalOwnedPublicRepos: number | null;
+  source?: 'graphql' | 'rest';
+  retrievedRepos?: number;
+  isTruncated?: boolean;
+  paginationFailed?: boolean;
   observedNonForkRepos: number;
   totalEligibleNonForkRepos: number | null;
   isComplete: boolean;
@@ -36,6 +40,10 @@ export interface GraphQLActivityDimension {
   contributionCurrentStreakDays: MetricValue<number>;
   contributionLongestStreakDays: MetricValue<number>;
   totalRecordedContributions: MetricValue<number>;
+  pullRequestContributions?: MetricValue<number>;
+  reviewContributions?: MetricValue<number>;
+  issueContributions?: MetricValue<number>;
+  commitContributions?: MetricValue<number>;
   privateContributionsCount: MetricValue<number>;
 }
 
@@ -43,7 +51,7 @@ export interface RestActivityDimension {
   source: 'rest_event_stream';
   observationWindowStart: string;
   observationWindowEnd: string;
-  observationWindowDays: 90;
+  observationWindowDays: number;
   collectionState: RestCollectionState;
   retrievedEventsCount: number;
   observedPublicEventDaysCount: MetricValue<number>;
@@ -71,7 +79,8 @@ export interface RepositoryMaintenanceDimension {
   repositoryCoverage: RepositoryCoverage;
   observationWindowStart: string;
   observationWindowEnd: string;
-  observationWindowDays: 90;
+  observationWindowDays: number;
+  maxPushAgeDays?: number;
   activeCount: MetricValue<number>;
   inactiveCount: MetricValue<number>;
   archivedCount: MetricValue<number>;
@@ -82,7 +91,7 @@ export interface CommunityEngagementDimension {
   source: 'rest_event_stream';
   observationWindowStart: string;
   observationWindowEnd: string;
-  observationWindowDays: 90;
+  observationWindowDays: number;
   collectionState: RestCollectionState;
   retrievedEventsCount: number;
   pullRequestEventActionsCount: MetricValue<number>;

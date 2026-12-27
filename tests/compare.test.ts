@@ -166,6 +166,7 @@ describe('Vercel Serverless Function Handler (api/compare/[left]/[right].js)', (
   })
 
   it('normalizes req.url when query parameters are supplied without full path', async () => {
+    const upstream = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(null, { status: 404 }))
     await new Promise<void>((resolve, reject) => {
       const server = createServer((req, res) => {
         // Simulate Vercel providing req.query when req.url was truncated
@@ -179,11 +180,29 @@ describe('Vercel Serverless Function Handler (api/compare/[left]/[right].js)', (
       server.listen(0, '127.0.0.1', () => {
         const { port } = server.address() as AddressInfo
         originalFetch(`http://127.0.0.1:${port}/`)
-          .catch(() => {})
-          .finally(() => server.close())
+          .catch(reject)
+          .finally(() => {
+            upstream.mockRestore()
+            server.close()
+          })
       })
       server.on('error', reject)
     })
+  })
+
+  it('sets private no-store Cache-Control on early 400 for non-string query parameters', () => {
+    const res = {
+      setHeader: vi.fn(),
+      status: vi.fn().mockReturnThis(),
+      json: vi.fn()
+    }
+    ;(compareHandler as (req: unknown, res: unknown) => void)(
+      { url: '/api/compare', query: { left: ['userA'], right: 'userB' } },
+      res
+    )
+    expect(res.setHeader).toHaveBeenCalledWith('Cache-Control', 'private, no-store')
+    expect(res.status).toHaveBeenCalledWith(400)
+    expect(res.json).toHaveBeenCalledWith({ error: 'Invalid GitHub username.' })
   })
 
   it('delegates to the underlying Express app and completes the response', async () => {

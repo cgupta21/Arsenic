@@ -31,6 +31,7 @@ export type {
 }
 
 export type User = {
+  id?: number
   login: string
   name: string | null
   avatar_url: string
@@ -54,12 +55,13 @@ export type Repo = {
   stargazers_count: number
   forks_count: number
   open_issues_count: number
+  openIssueSource?: 'graphql' | 'rest'
   updated_at: string
   pushed_at?: string | null
   fork: boolean
   archived?: boolean
-  status?: 'active' | 'watch' | 'stale' | 'archived'
-  daysSince?: number
+  status?: 'active' | 'watch' | 'stale' | 'archived' | 'unknown'
+  daysSince?: number | null
   issueRatio?: number
   languages?: { size: number; node: { name: string; color?: string | null } }[]
 }
@@ -67,9 +69,9 @@ export type Repo = {
 export type ActivityEvent = {
   id: string
   type: string
-  repo: { name: string }
+  repo?: { name: string }
   created_at: string
-  payload: { action?: string; commits?: { message: string }[] }
+  payload?: { action?: string; commits?: { message: string }[] }
 }
 
 export type ContributionDay = {
@@ -88,8 +90,8 @@ export type Dashboard = {
     days: ContributionDay[]
     total: number | null
     activeDays: number | null
-    currentStreak: number
-    longestStreak: number
+    currentStreak: number | null
+    longestStreak: number | null
     privateContributionCount: number
   }
   dataQuality?: {
@@ -97,13 +99,27 @@ export type Dashboard = {
     isEstimated: boolean
     isTruncated: boolean
     eventsUnavailable?: boolean
+    publicEventsUnavailable?: boolean
+    source?: TelemetrySource
+    collectionState?: RestCollectionState
+    observationWindowStart?: string
+    observationWindowEnd?: string
     oldestEventDate: string | null
     eventCount: number
     observedDaysCount?: number
   }
   observationWindowDays?: number
   languages: { name: string; size: number; pct: number; color: string | null }[]
-  timing: { commitsSampled: number; hours: number[]; weekdays: number[]; timezone?: string }
+  languageCoverage?: {
+    unit: 'bytes' | 'repositories'
+    denominator: number
+    unknownRepositories: number
+    omitted: number
+    omittedPct: number
+    unknownPct: number
+    incomplete: boolean
+  }
+  timing: { commitsSampled: number; hours: number[]; weekdays: number[]; timezone?: string; partial?: boolean; repositoriesSampled?: number }
   intelligence?: DeveloperIntelligence
   /** @deprecated Retired in M-03 in favor of multidimensional intelligence */
   score?: {
